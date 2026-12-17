@@ -20,16 +20,17 @@
 #include "Containers/UnrealString.h"
 #include "Misc/Char.h"
 #include "Containers/Array.h"
+#include "Interfaces/IPv4/IPv4Address.h"
 
 #define LOCTEXT_NAMESPACE "ZEDLiveLinkSource"
 
 #define RECV_BUFFER_SIZE 0
 
 FZEDLiveLinkSource::FZEDLiveLinkSource(const FZEDLiveLinkSettings& InSettings)
-: Socket(nullptr)
-, bIsRunning(false)
-, Thread(nullptr)
-, WaitTime(FTimespan::FromMilliseconds(500))
+	: Socket(nullptr)
+	, bIsRunning(false)
+	, Thread(nullptr)
+	, WaitTime(FTimespan::FromMilliseconds(500))
 {
 	// defaults
 	ZEDSettings = InSettings;
@@ -51,7 +52,7 @@ FZEDLiveLinkSource::FZEDLiveLinkSource(const FZEDLiveLinkSettings& InSettings)
 			.JoinedToGroup(ZEDSettings.Endpoint.Address)
 			.WithMulticastLoopback()
 			.WithMulticastTtl(2);
-					
+
 	}
 	else
 	{
@@ -62,7 +63,7 @@ FZEDLiveLinkSource::FZEDLiveLinkSource(const FZEDLiveLinkSettings& InSettings)
 			.BoundToPort(ZEDSettings.Endpoint.Port)
 			.WithReceiveBufferSize(RECV_BUFFER_SIZE);
 
-			//UE_LOG(LogTemp, Warning, TEXT("Connect to %s : %d"), *ZEDSettings.Endpoint.Address.ToString(), ZEDSettings.Endpoint.Port);
+		//UE_LOG(LogTemp, Warning, TEXT("Connect to %s : %d"), *ZEDSettings.Endpoint.Address.ToString(), ZEDSettings.Endpoint.Port);
 	}
 
 	RecvBuffer.SetNumUninitialized(RECV_BUFFER_SIZE);
@@ -70,6 +71,10 @@ FZEDLiveLinkSource::FZEDLiveLinkSource(const FZEDLiveLinkSettings& InSettings)
 	if ((Socket != nullptr) && (Socket->GetSocketType() == SOCKTYPE_Datagram))
 	{
 		SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+
+		// The clock responder runs on the same device as the tracking sender,
+		// on port 2001 next to the LiveLink port.
+		ClockSync = MakeUnique<FZEDClockSync>(2001, 10.0f);
 
 		Start();
 
@@ -80,6 +85,11 @@ FZEDLiveLinkSource::FZEDLiveLinkSource(const FZEDLiveLinkSettings& InSettings)
 FZEDLiveLinkSource::~FZEDLiveLinkSource()
 {
 	Stop();
+	if (ClockSync.IsValid())
+	{
+		ClockSync->Shutdown();
+		ClockSync.Reset();
+	}
 	if (Thread != nullptr)
 	{
 		Thread->WaitForCompletion();
@@ -122,13 +132,22 @@ void FZEDLiveLinkSource::Start()
 
 	ThreadName = "ZED UDP Receiver ";
 	ThreadName.AppendInt(FAsyncThreadIndex::GetNext());
-	
+
 	Thread = FRunnableThread::Create(this, *ThreadName, 0, TPri_AboveNormal);
+
+	if (ClockSync.IsValid())
+	{
+		ClockSync->Start();
+	}
 }
 
 void FZEDLiveLinkSource::Stop()
 {
 	bIsRunning = false;
+	if (ClockSync.IsValid())
+	{
+		ClockSync->Stop();
+	}
 }
 
 uint32 FZEDLiveLinkSource::Run()
@@ -146,14 +165,29 @@ uint32 FZEDLiveLinkSource::Run()
 				int32 Read = 0;
 				RecvBuffer.SetNumUninitialized(FMath::Min(Size, 65507u)); // max size of UDP packet
 				bool recv = Socket->RecvFrom(RecvBuffer.GetData(), RecvBuffer.Num(), Read, *Sender);
+				// Arrival is stamped here on the receiver thread, before the hand-over
+				// to the game thread adds its own delay.
+				const double ArrivalSeconds = FPlatformTime::Seconds();
 				if (recv)
 				{
 					if (Read > 0)
 					{
+						// The clock responder runs on the device that sends the tracking
+						// packets, so its address is taken from the packet sender.
+						if (ClockSync.IsValid())
+						{
+							FIPv4Address SenderAddress;
+							if (FIPv4Address::Parse(Sender->ToString(false), SenderAddress) && SenderAddress.Value != LastSenderIp)
+							{
+								LastSenderIp = SenderAddress.Value;
+								ClockSync->SetTarget(SenderAddress);
+							}
+						}
+
 						TSharedPtr<TArray<uint8>, ESPMode::ThreadSafe> ReceivedData = MakeShareable(new TArray<uint8>());
 						ReceivedData->SetNumUninitialized(Read);
 						memcpy(ReceivedData->GetData(), RecvBuffer.GetData(), Read);
-						AsyncTask(ENamedThreads::GameThread, [this, ReceivedData]() { ProcessReceivedData(ReceivedData); });
+						AsyncTask(ENamedThreads::GameThread, [this, ReceivedData, ArrivalSeconds]() { ProcessReceivedData(ReceivedData, ArrivalSeconds); });
 					}
 				}
 			}
@@ -170,7 +204,7 @@ uint32 FZEDLiveLinkSource::Run()
 	return 0;
 }
 
-void FZEDLiveLinkSource::ProcessReceivedData(TSharedPtr<TArray<uint8>> ReceivedData)
+void FZEDLiveLinkSource::ProcessReceivedData(TSharedPtr<TArray<uint8>> ReceivedData, double ArrivalSeconds)
 {
 	/// CONVERTNG TO STRING
 	FString recvedString;
@@ -263,6 +297,45 @@ void FZEDLiveLinkSource::ProcessReceivedData(TSharedPtr<TArray<uint8>> ReceivedD
 				{
 					if (UZEDLiveLinkSyncSubsystem* Sync = GEngine->GetEngineSubsystem<UZEDLiveLinkSyncSubsystem>())
 					{
+						// --- Clock sync diagnostics: capture-to-arrival age of this packet.
+						// The capture time is the ZED image timestamp (Jetson clock, ns),
+						// converted into the engine platform clock.
+						double Offset = 0.0;
+						double RoundTrip = 0.0;
+						if (ClockSync.IsValid() && ClockSync->GetEstimate(Offset, RoundTrip))
+						{
+							const double CaptureSeconds = static_cast<double>(frameData.Timestamp) * 1e-9 - Offset;
+							const double AgeMs = (ArrivalSeconds - CaptureSeconds) * 1000.0;
+
+							Sync->bClockSynced = true;
+							Sync->ClockOffsetSeconds = Offset;
+							Sync->ClockRoundTripMs = static_cast<float>(RoundTrip * 1000.0);
+							Sync->TrackingPacketAgeMs = static_cast<float>(AgeMs);
+
+							// Periodic summary: min / mean / max age over the last interval.
+							if (AgeCount == 0)
+							{
+								AgeLogStartTime = ArrivalSeconds;
+								AgeMinMs = AgeMs;
+								AgeMaxMs = AgeMs;
+							}
+							AgeMinMs = FMath::Min(AgeMinMs, AgeMs);
+							AgeMaxMs = FMath::Max(AgeMaxMs, AgeMs);
+							AgeSumMs += AgeMs;
+							++AgeCount;
+							if (ArrivalSeconds - AgeLogStartTime >= 5.0)
+							{
+								UE_LOG(LogZEDClockSync, Log, TEXT("Tracking packet age: min %.1f ms | mean %.1f ms | max %.1f ms | packets %d"),
+									AgeMinMs, AgeSumMs / AgeCount, AgeMaxMs, AgeCount);
+								AgeSumMs = 0.0;
+								AgeCount = 0;
+							}
+						}
+						else
+						{
+							Sync->bClockSynced = false;
+						}
+
 						Sync->OnZEDFrameArrived.Broadcast();
 					}
 				}

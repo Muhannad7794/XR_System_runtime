@@ -8,6 +8,7 @@
 #include "Roles/LiveLinkAnimationTypes.h"
 #include "ZEDLiveLinkSettings.h"
 #include "FrameData.h"
+#include "ZEDClockSync.h"
 
 
 class FRunnableThread;
@@ -49,7 +50,7 @@ public:
 
 	// End FRunnable Interface
 
-	void ProcessReceivedData(TSharedPtr<TArray<uint8>> ReceivedData);
+	void ProcessReceivedData(TSharedPtr<TArray<uint8>> ReceivedData, double ArrivalSeconds);
 
 private:
 
@@ -96,6 +97,20 @@ private:
 
 	// current timestamp
 	double CurrentTimeStamp = 0;
+
+	// Estimates the Jetson clock offset; the responder address is taken from
+	// the sender of the tracking packets.
+	TUniquePtr<FZEDClockSync> ClockSync;
+
+	// Last tracking sender address handed to ClockSync (receiver thread only).
+	uint32 LastSenderIp = 0;
+
+	// Accumulators for the periodic tracking packet age log (game thread only).
+	double AgeLogStartTime = 0.0;
+	double AgeSumMs = 0.0;
+	double AgeMinMs = 0.0;
+	double AgeMaxMs = 0.0;
+	int32 AgeCount = 0;
 
 	void UpdateAnimationStaticData(FName SubjectName, TArray<int>ParentsIdx, TArray<FName> TargetBones);
 
