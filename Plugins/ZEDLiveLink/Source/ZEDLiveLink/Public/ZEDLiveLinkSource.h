@@ -25,9 +25,9 @@ public:
 	virtual ~FZEDLiveLinkSource();
 
 	// Begin ILiveLinkSource Interface
-	
+
 	virtual void ReceiveClient(ILiveLinkClient* InClient, FGuid InSourceGuid) override;
-	
+
 	FString GetConnectionString() const;
 
 	virtual bool IsSourceStillValid() const override;
@@ -46,7 +46,7 @@ public:
 	virtual uint32 Run() override;
 	void Start();
 	virtual void Stop() override;
-	virtual void Exit() override { }
+	virtual void Exit() override {}
 
 	// End FRunnable Interface
 
@@ -111,6 +111,14 @@ private:
 	double AgeMinMs = 0.0;
 	double AgeMaxMs = 0.0;
 	int32 AgeCount = 0;
+
+	// Frames in the current log interval labelled with arrival time instead of
+	// capture time (game thread only).
+	int32 ArrivalLabelCount = 0;
+
+	// Sum of (application clock - platform clock) over the current log
+	// interval, in milliseconds (game thread only).
+	double EngineClockDiffSumMs = 0.0;
 
 	void UpdateAnimationStaticData(FName SubjectName, TArray<int>ParentsIdx, TArray<FName> TargetBones);
 

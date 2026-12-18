@@ -21,10 +21,31 @@
 #include "Misc/Char.h"
 #include "Containers/Array.h"
 #include "Interfaces/IPv4/IPv4Address.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/App.h"
 
 #define LOCTEXT_NAMESPACE "ZEDLiveLinkSource"
 
 #define RECV_BUFFER_SIZE 0
+
+// Selects the time label (WorldTime) attached to each LiveLink frame.
+//   1: ZED capture time, converted from the Jetson clock into the engine
+//      platform clock through FZEDClockSync. Frames are spaced as they were
+//      captured, independent of network and processing jitter.
+//   0: arrival time on the receiver thread (previous behaviour).
+// Until the clock estimate is valid, or when a converted capture time fails
+// the plausibility check, the arrival time is used for that frame.
+static TAutoConsoleVariable<int32> CVarZEDUseCaptureTime(
+	TEXT("ZED.LiveLink.UseCaptureTime"),
+	1,
+	TEXT("1: label LiveLink frames with the ZED capture time (requires clock sync). 0: label with the arrival time."),
+	ECVF_Default);
+
+// Plausibility window for a converted capture time, relative to its arrival.
+// A capture time later than its arrival, or older than one second, indicates
+// an invalid clock estimate rather than real transport delay.
+static constexpr double MinPlausibleAgeSeconds = -0.005;
+static constexpr double MaxPlausibleAgeSeconds = 1.0;
 
 FZEDLiveLinkSource::FZEDLiveLinkSource(const FZEDLiveLinkSettings& InSettings)
 	: Socket(nullptr)
@@ -269,12 +290,32 @@ void FZEDLiveLinkSource::ProcessReceivedData(TSharedPtr<TArray<uint8>> ReceivedD
 					}
 				}
 
+				// --- Frame time label.
+				// The ZED image timestamp (Jetson clock, ns) is converted into the
+				// engine platform clock with the current clock offset estimate. The
+				// converted capture time becomes the frame's WorldTime, so LiveLink
+				// interpolates between poses at the instants they were captured.
+				// Arrival time is the fallback while no estimate exists or when the
+				// converted value is implausible.
+				double ClockOffset = 0.0;
+				double ClockRoundTrip = 0.0;
+				const bool bClockSynced = ClockSync.IsValid() && ClockSync->GetEstimate(ClockOffset, ClockRoundTrip);
+				const double CaptureSeconds = bClockSynced
+					? static_cast<double>(frameData.Timestamp) * 1e-9 - ClockOffset
+					: ArrivalSeconds;
+				const double AgeSeconds = ArrivalSeconds - CaptureSeconds;
+				const bool bCapturePlausible = bClockSynced
+					&& AgeSeconds >= MinPlausibleAgeSeconds
+					&& AgeSeconds <= MaxPlausibleAgeSeconds;
+				const bool bUseCaptureTime = bCapturePlausible && CVarZEDUseCaptureTime.GetValueOnGameThread() != 0;
+				const double FrameWorldTime = bUseCaptureTime ? CaptureSeconds : ArrivalSeconds;
+
 				if (frameData.SubjectRole == ULiveLinkCameraRole::StaticClass())
 				{
 					FrameData = FLiveLinkCameraFrameData::StaticStruct();
 					FLiveLinkCameraFrameData& CameraData = *FrameData.Cast<FLiveLinkCameraFrameData>();
 
-					CameraData.WorldTime = FPlatformTime::Seconds();
+					CameraData.WorldTime = FrameWorldTime;
 					CameraData.Transform = frameData.CameraTransform;
 
 				}
@@ -283,7 +324,7 @@ void FZEDLiveLinkSource::ProcessReceivedData(TSharedPtr<TArray<uint8>> ReceivedD
 					FrameData = FLiveLinkAnimationFrameData::StaticStruct();
 					FLiveLinkAnimationFrameData& AnimData = *FrameData.Cast<FLiveLinkAnimationFrameData>();
 
-					AnimData.WorldTime = FPlatformTime::Seconds();
+					AnimData.WorldTime = FrameWorldTime;
 					AnimData.Transforms = frameData.BoneTransform;
 				}
 
@@ -298,35 +339,49 @@ void FZEDLiveLinkSource::ProcessReceivedData(TSharedPtr<TArray<uint8>> ReceivedD
 					if (UZEDLiveLinkSyncSubsystem* Sync = GEngine->GetEngineSubsystem<UZEDLiveLinkSyncSubsystem>())
 					{
 						// --- Clock sync diagnostics: capture-to-arrival age of this packet.
-						// The capture time is the ZED image timestamp (Jetson clock, ns),
-						// converted into the engine platform clock.
-						double Offset = 0.0;
-						double RoundTrip = 0.0;
-						if (ClockSync.IsValid() && ClockSync->GetEstimate(Offset, RoundTrip))
+						if (bClockSynced)
 						{
-							const double CaptureSeconds = static_cast<double>(frameData.Timestamp) * 1e-9 - Offset;
-							const double AgeMs = (ArrivalSeconds - CaptureSeconds) * 1000.0;
+							const double AgeMs = AgeSeconds * 1000.0;
 
 							Sync->bClockSynced = true;
-							Sync->ClockOffsetSeconds = Offset;
-							Sync->ClockRoundTripMs = static_cast<float>(RoundTrip * 1000.0);
+							Sync->ClockOffsetSeconds = ClockOffset;
+							Sync->ClockRoundTripMs = static_cast<float>(ClockRoundTrip * 1000.0);
 							Sync->TrackingPacketAgeMs = static_cast<float>(AgeMs);
 
-							// Periodic summary: min / mean / max age over the last interval.
+							// Periodic summary: min / mean / max age over the last interval,
+							// the label source, and the engine clock check.
 							if (AgeCount == 0)
 							{
 								AgeLogStartTime = ArrivalSeconds;
 								AgeMinMs = AgeMs;
 								AgeMaxMs = AgeMs;
+								ArrivalLabelCount = 0;
+								EngineClockDiffSumMs = 0.0;
 							}
 							AgeMinMs = FMath::Min(AgeMinMs, AgeMs);
 							AgeMaxMs = FMath::Max(AgeMaxMs, AgeMs);
 							AgeSumMs += AgeMs;
 							++AgeCount;
+							if (!bUseCaptureTime)
+							{
+								++ArrivalLabelCount;
+							}
+							// LiveLink evaluates subjects against the engine application
+							// clock (FApp::GetCurrentTime), while frame labels use the
+							// platform clock. The difference is expected to stay between
+							// zero and minus one frame period (the application clock is
+							// sampled at the start of the frame). A larger or growing value
+							// means the custom timestep runs the application clock on a
+							// different base, and the labels need the same base.
+							EngineClockDiffSumMs += (FApp::GetCurrentTime() - FPlatformTime::Seconds()) * 1000.0;
+
 							if (ArrivalSeconds - AgeLogStartTime >= 5.0)
 							{
-								UE_LOG(LogZEDClockSync, Log, TEXT("Tracking packet age: min %.1f ms | mean %.1f ms | max %.1f ms | packets %d"),
-									AgeMinMs, AgeSumMs / AgeCount, AgeMaxMs, AgeCount);
+								UE_LOG(LogZEDClockSync, Log,
+									TEXT("Tracking packet age: min %.1f ms | mean %.1f ms | max %.1f ms | packets %d | label %s (arrival-labelled %d) | app-platform clock %+.1f ms"),
+									AgeMinMs, AgeSumMs / AgeCount, AgeMaxMs, AgeCount,
+									CVarZEDUseCaptureTime.GetValueOnGameThread() != 0 ? TEXT("capture") : TEXT("arrival"),
+									ArrivalLabelCount, EngineClockDiffSumMs / AgeCount);
 								AgeSumMs = 0.0;
 								AgeCount = 0;
 							}
