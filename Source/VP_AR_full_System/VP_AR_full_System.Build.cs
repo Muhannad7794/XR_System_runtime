@@ -10,7 +10,14 @@ public class VP_AR_full_System : ModuleRules
 
         PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "LiveLinkInterface", "LiveLinkMessageBusFramework", "NNE", "RenderCore", "RHI", "Renderer", "Niagara", "PhysicsCore" });
 
-        PrivateDependencyModuleNames.AddRange(new string[] {  });
+        // Used by the plate synchronisation: clock offset (ZEDLiveLink) and capture
+        // times of the depth stream (NDIIO). The other modules provide headers that
+        // the NDI receiver includes.
+        PrivateDependencyModuleNames.AddRange(new string[] {
+            "ZEDLiveLink", "NDIIO",
+            "Media", "MediaAssets", "MediaIOCore", "MediaUtils", "TimeManagement",
+            "AudioMixer", "AudioExtensions"
+        });
 
 		// Uncomment if you are using Slate UI
 		// PrivateDependencyModuleNames.AddRange(new string[] { "Slate", "SlateCore" });
