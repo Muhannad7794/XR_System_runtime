@@ -27,7 +27,13 @@ DECLARE_LOG_CATEGORY_EXTERN(LogPlateSync, Log, All);
  *   wanted moment = engine time of this frame - PlateDelay_ms
  *
  *   Depth   The last HistorySize depth frames are kept. The frame captured
- *           closest to the wanted moment is used.
+ *           closest to the wanted moment is used. The depth camera is not locked
+ *           to the plate camera, so up to half a frame of difference remains,
+ *           more after a lost frame. The camera movement during this difference
+ *           is known from the tracking and is handed to the reprojection, which
+ *           then shows the depth map from the camera position of the wanted
+ *           moment. The movement of people during this difference is not known
+ *           and stays uncorrected.
  *   CG      The scene captures of the CG layer are placed at the camera pose of
  *           the wanted moment, interpolated between two tracked poses.
  *
@@ -54,6 +60,11 @@ public:
     /** Selects the depth frame by capture time. Off: the newest frame is used. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync")
     bool bSyncDepth = true;
+
+    /** Corrects the camera movement between the capture of the depth frame and
+     *  the wanted moment. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync")
+    bool bCorrectCameraMotion = true;
 
     /** Places the CG scene captures at the pose of the wanted moment. Off: the
      *  scene captures follow the tracked camera directly. */
@@ -109,6 +120,11 @@ public:
      *  called once per frame, before the synced depth map is read. */
     void UpdateDepth();
 
+    /** Converts a point from the depth camera at the capture of the selected depth
+     *  frame to the depth camera at the wanted moment. Unreal axes, centimetres.
+     *  Identity if the movement is unknown or its correction is off. */
+    const FTransform& GetDepthCameraMotion() const { return DepthCameraMotion; }
+
     /** Sets the scene captures that render the CG layer. */
     void SetSceneCaptures(const TArray<USceneCaptureComponent2D*>& InCaptures);
 
@@ -122,6 +138,10 @@ private:
     /** Engine time of the wanted moment, in seconds. */
     double WantedTime() const;
 
+    /** The tracked pose of the depth camera at a moment in engine time. */
+    bool GetPoseAt(double Time, FTransform& OutPose) const;
+
+    void UpdateDepthCameraMotion(double DepthTime);
     void UpdateSceneCaptures();
     void ResetSceneCaptures();
     void LogStatus();
@@ -131,6 +151,22 @@ private:
 
     /** Shared with the render thread. */
     TSharedPtr<FDepthHistory, ESPMode::ThreadSafe> History;
+
+    FTransform DepthCameraMotion = FTransform::Identity;
+
+    /** Collected for the status line of the log. */
+    struct FStatistics
+    {
+        int32 Frames = 0;
+        int32 LateFrames = 0;
+        int32 UncorrectedFrames = 0;
+        double AgeSum = 0.0;
+        double AgeMax = 0.0;
+        double ErrorSum = 0.0;
+        double ErrorMax = 0.0;
+        double MotionMax_deg = 0.0;
+    };
+    FStatistics Statistics;
 
     TArray<FCaptureEntry> Captures;
     bool bCapturesMoved = false;

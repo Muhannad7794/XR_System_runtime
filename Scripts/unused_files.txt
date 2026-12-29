@@ -1,0 +1,20 @@
+Content/Main.umap
+Content/ZED_camera_tracking.uasset
+Content/Occlusion_System/RT_ZED_SpoutDepth.uasset
+Content/Occlusion_System/Compositing/RT_CG_SceneDepth.uasset
+Content/Occlusion_System/Compositing/RT_CG_Scene_color.uasset
+Content/Occlusion_System/Compositing/RT_Z_Reprojected.uasset
+Content/Occlusion_System/Materials/M_CustomCompositer.uasset
+Content/Occlusion_System/Materials/M_Holdout_Compositor.uasset
+Content/Occlusion_System/Materials/M_Occluder_Invisible.uasset
+Content/Occlusion_System/Media/LiveAction_feed.uasset
+Content/Occlusion_System/Media/MP_RGB_feed.uasset
+Content/Occlusion_System/NDI_Manager/NDI_RGB_Actor.uasset
+Content/Occlusion_System/NDI_Manager/T_NDI_RGB.uasset
+Content/Occlusion_System/NDI_Manager/T_NDI_RGB_Mat.uasset
+Content/Occlusion_System/Textures/RT_Depth_Reprojected.uasset
+Content/Occlusion_System/Textures/RT_ZED_Depth.uasset
+Content/Occlusion_System/Textures/RT_ZED_Reprojected.uasset
+Content/Occlusion_System/Textures/RT_ZED_SpoutDepth.uasset
+Content/Occlusion_System/Textures/Sony_RGB.uasset
+Source/VP_AR_full_System/Public/kinematicEI_system/It is a bit better but still not go.txt

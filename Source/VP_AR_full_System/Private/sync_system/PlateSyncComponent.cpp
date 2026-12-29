@@ -30,6 +30,11 @@ namespace
     // half a frame at 30 fps means that the depth map arrived too late.
     constexpr int64 LateTolerance = 166667;
 
+    // Larger movements between a depth frame and its plate image are not real.
+    // They occur when the tracking corrects its position in one step.
+    constexpr double MaxMotion_cm = 50.0;
+    constexpr double MaxMotion_deg = 30.0;
+
     void CopyDepth(FRHICommandListImmediate& RHICmdList, FRHITexture* Source, FRHITexture* Target)
     {
         RHICmdList.Transition(FRHITransitionInfo(Source, ERHIAccess::Unknown, ERHIAccess::CopySrc));
@@ -66,24 +71,19 @@ namespace
 }
 
 /** Depth frames and their capture times. The members of the first group are used
- *  on the render thread only, the statistics are guarded by StatsLock. */
+ *  on the render thread only, the second group is guarded by Lock. */
 struct FDepthHistory
 {
-    int64 LatestTimecode = 0;
     int64 LastStored = 0;
     int32 Next = 0;
-    TArray<int64> Times;
     TArray<FTextureRHIRef> Textures;
     FDelegateHandle CaptureHandle;
 
-    FCriticalSection StatsLock;
+    FCriticalSection Lock;
+    int64 LatestTimecode = 0;
+    TArray<int64> Times;
+    int32 Received = 0;
     bool bFormatMismatch = false;
-    int32 Frames = 0;
-    int32 LateFrames = 0;
-    double AgeSum = 0.0;
-    double AgeMax = 0.0;
-    double ErrorSum = 0.0;
-    double ErrorMax = 0.0;
 };
 
 UPlateSyncComponent::UPlateSyncComponent()
@@ -133,6 +133,8 @@ void UPlateSyncComponent::InitialiseDepth(FIntPoint Size)
         State->CaptureHandle = Receiver->OnNDIReceiverVideoCaptureEvent.AddLambda(
             [State](UNDIMediaReceiver*, const NDIlib_video_frame_v2_t& Frame)
             {
+                FScopeLock Lock(&State->Lock);
+                State->Received += Frame.timecode != State->LatestTimecode ? 1 : 0;
                 State->LatestTimecode = Frame.timecode;
             });
     });
@@ -140,19 +142,11 @@ void UPlateSyncComponent::InitialiseDepth(FIntPoint Size)
 
 void UPlateSyncComponent::UpdateDepth()
 {
+    DepthCameraMotion = FTransform::Identity;
     if (!History.IsValid() || !LiveDepthTexture || !SyncedDepth)
     {
         return;
     }
-
-    // The capture times use the clock of the Jetson, so the wanted moment is
-    // converted to that clock.
-    const UZEDLiveLinkSyncSubsystem* Clock = GetClock();
-    const double Offset = Clock ? Clock->ClockOffsetSeconds : 0.0;
-    const int64 Now = static_cast<int64>((FApp::GetCurrentTime() + Offset) * TicksPerSecond);
-    const int64 Wanted = static_cast<int64>((WantedTime() + DepthTrim_ms / 1000.0 + Offset) * TicksPerSecond);
-    const bool bSelect = bSyncDepth && Clock != nullptr;
-    const bool bClock = Clock != nullptr;
 
     FTextureResource* Live = LiveDepthTexture->GetResource();
     FTextureRenderTargetResource* Synced = SyncedDepth->GameThread_GetRenderTargetResource();
@@ -161,12 +155,56 @@ void UPlateSyncComponent::UpdateDepth()
         return;
     }
 
+    // The capture times use the clock of the depth computer, so the wanted moment
+    // is converted to that clock.
+    const UZEDLiveLinkSyncSubsystem* Clock = GetClock();
+    const double Offset = Clock ? Clock->ClockOffsetSeconds : 0.0;
+    const int64 Now = static_cast<int64>((FApp::GetCurrentTime() + Offset) * TicksPerSecond);
+    const int64 Wanted = static_cast<int64>((WantedTime() + DepthTrim_ms / 1000.0 + Offset) * TicksPerSecond);
+
+    // The frame is selected here and not on the render thread, because the camera
+    // movement has to be calculated for exactly the frame that is shown.
+    int64 Newest = 0;
+    int64 Selected = 0;
+    {
+        FScopeLock Lock(&History->Lock);
+        Newest = History->LatestTimecode;
+        Selected = Newest;
+        if (bSyncDepth && Clock)
+        {
+            for (const int64 Time : History->Times)
+            {
+                if (Time > 0 && FMath::Abs(Time - Wanted) < FMath::Abs(Selected - Wanted))
+                {
+                    Selected = Time;
+                }
+            }
+        }
+    }
+
+    if (Clock && Selected > 0)
+    {
+        // DepthTrim_ms describes by how much the time label of a depth frame is
+        // later than its content.
+        UpdateDepthCameraMotion(Selected / TicksPerSecond - Offset - DepthTrim_ms / 1000.0);
+
+        const double Age = (Now - Newest) / TicksPerMillisecond;
+        const double Error = FMath::Abs(Selected - Wanted) / TicksPerMillisecond;
+        ++Statistics.Frames;
+        Statistics.LateFrames += Wanted > Newest + LateTolerance ? 1 : 0;
+        Statistics.AgeSum += Age;
+        Statistics.AgeMax = FMath::Max(Statistics.AgeMax, Age);
+        Statistics.ErrorSum += Error;
+        Statistics.ErrorMax = FMath::Max(Statistics.ErrorMax, Error);
+    }
+
     TSharedPtr<FDepthHistory, ESPMode::ThreadSafe> State = History;
-    ENQUEUE_RENDER_COMMAND(PlateSync_SelectDepth)(
-        [State, Live, Synced, Now, Wanted, bSelect, bClock](FRHICommandListImmediate& RHICmdList)
+    ENQUEUE_RENDER_COMMAND(PlateSync_ShowDepth)(
+        [State, Live, Synced, Selected](FRHICommandListImmediate& RHICmdList)
         {
             // The receiver updates its texture and the timecode together at the
             // end of a rendered frame, so both belong to the same depth frame.
+            FScopeLock Lock(&State->Lock);
             const int64 Time = State->LatestTimecode;
             FRHITexture* Source = Live->TextureRHI;
             FRHITexture* Target = Synced->GetRenderTargetTexture();
@@ -177,14 +215,10 @@ void UPlateSyncComponent::UpdateDepth()
 
             // A direct copy needs equal textures.
             const ETextureCreateFlags SourceSRGB = Source->GetFlags() & ETextureCreateFlags::SRGB;
-            const bool bMismatch = Source->GetSizeXY() != Target->GetSizeXY()
+            State->bFormatMismatch = Source->GetSizeXY() != Target->GetSizeXY()
                 || Source->GetFormat() != Target->GetFormat()
                 || SourceSRGB != (Target->GetFlags() & ETextureCreateFlags::SRGB);
-            {
-                FScopeLock Lock(&State->StatsLock);
-                State->bFormatMismatch = bMismatch;
-            }
-            if (bMismatch)
+            if (State->bFormatMismatch)
             {
                 return;
             }
@@ -212,41 +246,51 @@ void UPlateSyncComponent::UpdateDepth()
                 State->Next = (State->Next + 1) % Count;
             }
 
-            int32 Best = INDEX_NONE;
-            if (bSelect)
-            {
-                for (int32 i = 0; i < Count; ++i)
-                {
-                    if (State->Times[i] > 0
-                        && (Best == INDEX_NONE || FMath::Abs(State->Times[i] - Wanted) < FMath::Abs(State->Times[Best] - Wanted)))
-                    {
-                        Best = i;
-                    }
-                }
-            }
-            if (Best == INDEX_NONE)
+            const int32 Index = Selected > 0 ? State->Times.Find(Selected) : INDEX_NONE;
+            if (Index == INDEX_NONE)
             {
                 CopyDepth(RHICmdList, Source, Target);
             }
             else
             {
-                CopyDepth(RHICmdList, State->Textures[Best], Target);
-            }
-
-            if (bClock)
-            {
-                const int64 ShownTime = Best == INDEX_NONE ? State->LastStored : State->Times[Best];
-                const double Age = (Now - State->LastStored) / TicksPerMillisecond;
-                const double Error = FMath::Abs(ShownTime - Wanted) / TicksPerMillisecond;
-                FScopeLock Lock(&State->StatsLock);
-                ++State->Frames;
-                State->LateFrames += Wanted > State->LastStored + LateTolerance ? 1 : 0;
-                State->AgeSum += Age;
-                State->AgeMax = FMath::Max(State->AgeMax, Age);
-                State->ErrorSum += Error;
-                State->ErrorMax = FMath::Max(State->ErrorMax, Error);
+                CopyDepth(RHICmdList, State->Textures[Index], Target);
             }
         });
+}
+
+bool UPlateSyncComponent::GetPoseAt(double Time, FTransform& OutPose) const
+{
+    ILiveLinkClient* Client = GetLiveLinkClient();
+    FLiveLinkSubjectFrameData Frame;
+    return Client
+        && Client->EvaluateFrameAtWorldTime_AnyThread(TrackingSubject, Time, ULiveLinkTransformRole::StaticClass(), Frame)
+        && ReadPose(Frame, OutPose);
+}
+
+void UPlateSyncComponent::UpdateDepthCameraMotion(double DepthTime)
+{
+    if (!bCorrectCameraMotion)
+    {
+        return;
+    }
+
+    FTransform PoseAtDepth;
+    FTransform PoseAtPlate;
+    if (!GetPoseAt(DepthTime, PoseAtDepth) || !GetPoseAt(WantedTime(), PoseAtPlate))
+    {
+        ++Statistics.UncorrectedFrames;
+        return;
+    }
+
+    const FTransform Motion = PoseAtDepth * PoseAtPlate.Inverse();
+    const double Angle = FMath::RadiansToDegrees(Motion.GetRotation().GetNormalized().AngularDistance(FQuat::Identity));
+    if (Angle > MaxMotion_deg || Motion.GetTranslation().Size() > MaxMotion_cm)
+    {
+        ++Statistics.UncorrectedFrames;
+        return;
+    }
+    Statistics.MotionMax_deg = FMath::Max(Statistics.MotionMax_deg, Angle);
+    DepthCameraMotion = Motion;
 }
 
 // -----------------------------------------------------------------------------
@@ -299,8 +343,7 @@ void UPlateSyncComponent::UpdateSceneCaptures()
     FTransform PoseWanted;
     if (!Client->EvaluateFrame_AnyThread(TrackingSubject, ULiveLinkTransformRole::StaticClass(), Frame)
         || !ReadPose(Frame, PoseNow)
-        || !Client->EvaluateFrameAtWorldTime_AnyThread(TrackingSubject, WantedTime(), ULiveLinkTransformRole::StaticClass(), Frame)
-        || !ReadPose(Frame, PoseWanted))
+        || !GetPoseAt(WantedTime(), PoseWanted))
     {
         ResetSceneCaptures();
         return;
@@ -357,36 +400,36 @@ void UPlateSyncComponent::LogStatus()
         return;
     }
 
-    int32 Frames = 0;
-    int32 Late = 0;
+    int32 Received = 0;
     bool bMismatch = false;
-    double AgeMean = 0.0, AgeMax = 0.0, ErrorMean = 0.0, ErrorMax = 0.0;
     if (History.IsValid())
     {
-        FScopeLock Lock(&History->StatsLock);
-        Frames = History->Frames;
-        Late = History->LateFrames;
+        FScopeLock Lock(&History->Lock);
+        Received = History->Received;
+        History->Received = 0;
         bMismatch = History->bFormatMismatch;
-        AgeMean = Frames ? History->AgeSum / Frames : 0.0;
-        AgeMax = History->AgeMax;
-        ErrorMean = Frames ? History->ErrorSum / Frames : 0.0;
-        ErrorMax = History->ErrorMax;
-        History->Frames = History->LateFrames = 0;
-        History->AgeSum = History->AgeMax = History->ErrorSum = History->ErrorMax = 0.0;
     }
+    const FStatistics Stats = Statistics;
+    Statistics = FStatistics();
+    const int32 Frames = FMath::Max(Stats.Frames, 1);
 
     if (bMismatch)
     {
-        UE_LOG(LogPlateSync, Error, TEXT("LiveDepthTexture does not have the expected size (ImageWidth x ImageHeight) or format (8-bit BGRA, sRGB). The depth map is not updated."));
+        UE_LOG(LogPlateSync, Error, TEXT("LiveDepthTexture does not have the expected size (image size of the calibration) or format (8-bit BGRA, sRGB). The depth map is not updated."));
     }
-    else if (History.IsValid() && Frames == 0)
+    else if (History.IsValid() && Stats.Frames == 0)
     {
-        UE_LOG(LogPlateSync, Warning, TEXT("No capture times from the depth receiver. Check that DepthReceiver is the receiver used by the level."));
+        UE_LOG(LogPlateSync, Warning, TEXT("No capture times from the depth receiver. Normal for the first line. Otherwise check that DepthReceiver is the receiver used by the level."));
     }
+
+    // Depth offset: time between the plate image, as given by PlateDelay_ms, and
+    // the depth frame shown with it. The real age of the plate is not measured.
+    const FString Motion = !bCorrectCameraMotion ? FString(TEXT("camera movement not corrected"))
+        : FString::Printf(TEXT("camera movement corrected up to %.2f deg, not possible in %d"), Stats.MotionMax_deg, Stats.UncorrectedFrames);
     UE_LOG(LogPlateSync, Log,
-        TEXT("Plate delay %.0f ms | newest depth is %.0f ms old (max %.0f) | depth %s, off by %.1f ms (max %.1f), too late %d of %d | tracking arrives after %.0f ms | CG %s, %d captures"),
-        PlateDelay_ms, AgeMean, AgeMax,
-        bSyncDepth ? TEXT("synced") : TEXT("newest"), ErrorMean, ErrorMax, Late, Frames,
+        TEXT("Plate delay %.0f ms | %d frames, %d depth frames received | newest depth is %.0f ms old (max %.0f), too late in %d | depth offset %.1f ms (max %.1f)%s, %s | tracking arrives after %.0f ms | CG %s, %d captures"),
+        PlateDelay_ms, Stats.Frames, Received, Stats.AgeSum / Frames, Stats.AgeMax, Stats.LateFrames,
+        Stats.ErrorSum / Frames, Stats.ErrorMax, bSyncDepth ? TEXT("") : TEXT(", newest frame shown"), *Motion,
         Clock->TrackingPacketAgeMs,
         !bSyncCG ? TEXT("newest") : bLastPoseValid ? TEXT("synced") : TEXT("NOT SYNCED (check TrackingSubject and TrackerAnchor)"),
         Captures.Num());

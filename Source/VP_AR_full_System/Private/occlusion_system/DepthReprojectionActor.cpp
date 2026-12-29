@@ -1,79 +1,61 @@
 #include "occlusion_system/DepthReprojectionActor.h"
-#include "Kismet/KismetRenderingLibrary.h"
-#include "Kismet/KismetMaterialLibrary.h"
+
+#include "calibration_system/SpatialCalibration.h"
+#include "sync_system/PlateSyncComponent.h"
+
+#include "CineCameraComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
+#include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
+#include "Kismet/KismetMaterialLibrary.h"
+#include "Kismet/KismetRenderingLibrary.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "UObject/UObjectIterator.h"
-#include "sync_system/PlateSyncComponent.h"
 
 namespace
 {
-    // Iterations of the lens inversion. The remaining error after five is below
-    // 0.001 pixels for the calibrated lens. MF_PlateLensCorrection uses the same.
-    constexpr int32 LensIterations = 5;
+    /** Unreal axes (X forward, Y right, Z up) to OpenCV axes (X right, Y down,
+     *  Z forward) and back. */
+    FVector ToOpenCV(const FVector& V) { return FVector(V.Y, -V.Z, V.X); }
+    FVector ToUnreal(const FVector& V) { return FVector(V.Z, V.X, -V.Y); }
+
+    constexpr double CentimetresPerMetre = 100.0;
 }
 
 ADepthReprojectionActor::ADepthReprojectionActor()
 {
     PrimaryActorTick.bCanEverTick = true;
     PrimaryActorTick.bStartWithTickEnabled = true;
-
     PlateSync = CreateDefaultSubobject<UPlateSyncComponent>(TEXT("PlateSync"));
-
-    // Default values matching zed_streamer.py constants
-    DepthMin_Metres = 0.5f;
-    DepthMax_Metres = 6.0f;
-    ImageWidth = 1920.0f;
-    ImageHeight = 1080.0f;
-
-    // Default intrinsics - these must be overwritten in the Details panel
-    // with values from spatial_calibration.json before use
-    Sony_FX = 1000.0f;
-    Sony_FY = 1000.0f;
-    Sony_CX = 960.0f;
-    Sony_CY = 540.0f;
-
-    ZED_FX = 1000.0f;
-    ZED_FY = 1000.0f;
-    ZED_CX = 960.0f;
-    ZED_CY = 540.0f;
-
-    // Default extrinsics from the calibration example in the README
-    // translation_cm: [-7.71, -10.36, -4.11] -> converted to metres
-    ExtrinsicTranslation_Metres = FVector(-0.0771f, -0.1036f, -0.0411f);
-    ExtrinsicRotation_Degrees = FVector(-0.33f, 1.94f, 0.35f);
+    CGLayers.Add(FName("AR_Objects"));
 }
 
 void ADepthReprojectionActor::BeginPlay()
 {
     Super::BeginPlay();
 
-    if (!ReprojectionMaterial)
+    if (!Calibration || !Calibration->IsValidCalibration())
     {
-        UE_LOG(LogTemp, Error, TEXT("ADepthReprojectionActor: ReprojectionMaterial is not assigned. Assign M_ZED_DepthReproject in the Details panel."));
+        UE_LOG(LogPlateSync, Error, TEXT("No calibration. Assign DA_SpatialCalibration to Calibration and press Import From Json in that asset. Depth and lens correction are off."));
         return;
     }
-
-    if (!RT_ZED_Reprojected)
+    if (!ReprojectionMaterial || !RT_ZED_Reprojected || !PlateLensParameters)
     {
-        UE_LOG(LogTemp, Error, TEXT("ADepthReprojectionActor: RT_ZED_Reprojected is not assigned. Assign or create RT_ZED_Reprojected in the Details panel."));
+        UE_LOG(LogPlateSync, Error, TEXT("Assign ReprojectionMaterial, RT_ZED_Reprojected and PlateLensParameters. Depth and lens correction are off."));
         return;
     }
+    if (Calibration->IsOutdated())
+    {
+        UE_LOG(LogPlateSync, Warning, TEXT("%s has changed since the import. Press Import From Json in %s to use the new values."), *Calibration->JsonFile.FilePath, *Calibration->GetName());
+    }
 
-    // Create a dynamic material instance so scalar and vector parameters
-    // can be set at runtime without affecting the base material asset.
     ReprojectionMID = UMaterialInstanceDynamic::Create(ReprojectionMaterial, this);
 
-    if (!ReprojectionMID)
-    {
-        UE_LOG(LogTemp, Error, TEXT("ADepthReprojectionActor: Failed to create dynamic material instance."));
-        return;
-    }
-
-    // Bind the depth map that belongs to the current plate image. Without it,
-    // the material keeps its default texture, the live depth stream.
-    PlateSync->InitialiseDepth(FIntPoint(FMath::RoundToInt32(ImageWidth), FMath::RoundToInt32(ImageHeight)));
+    // Bind the depth map that belongs to the current plate image. Without it, the
+    // material keeps its default texture, the live depth stream.
+    PlateSync->InitialiseDepth(FIntPoint(Calibration->ImageWidth, Calibration->ImageHeight));
     if (UTextureRenderTarget2D* SyncedDepth = PlateSync->GetSyncedDepth())
     {
         const FName ParameterName("ZEDDepthTex");
@@ -84,162 +66,15 @@ void ADepthReprojectionActor::BeginPlay()
         }
         else
         {
-            UE_LOG(LogTemp, Error, TEXT("ADepthReprojectionActor: %s has no texture parameter named ZEDDepthTex. The depth map is not synchronised."), *ReprojectionMaterial->GetName());
+            UE_LOG(LogPlateSync, Error, TEXT("%s has no texture parameter named ZEDDepthTex. The depth map is not synchronised."), *ReprojectionMaterial->GetName());
         }
     }
 
-    // Push all calibrated parameters to the material
-    UpdateMaterialParameters();
-    UpdateLensParameters();
+    WriteMaterialParameters();
+    WriteLensParameters();
     SearchStartTime = GetWorld()->GetTimeSeconds();
-
-    UE_LOG(LogTemp, Log, TEXT("ADepthReprojectionActor: Reprojection pipeline initialised. Depth range: %.2fm to %.2fm"), DepthMin_Metres, DepthMax_Metres);
-}
-
-void ADepthReprojectionActor::Tick(float DeltaTime)
-{
-    Super::Tick(DeltaTime);
-
-    // The scene captures can be created after this actor, so they are searched
-    // until they exist.
-    if (!bSceneCapturesReady)
-    {
-        bSceneCapturesReady = SetupSceneCaptures();
-        if (!bSceneCapturesReady && !bSearchWarningShown && GetWorld()->GetTimeSeconds() - SearchStartTime > 2.0)
-        {
-            bSearchWarningShown = true;
-            UE_LOG(LogTemp, Error, TEXT("ADepthReprojectionActor: No scene capture draws into RT_CG_Color or RT_CG_Depth. Assign both render targets in the Details panel."));
-        }
-    }
-
-    if (!bDrivenByBlueprint)
-    {
-        DrawReprojection();
-    }
-}
-
-void ADepthReprojectionActor::Reproject()
-{
-    bDrivenByBlueprint = true;
-    DrawReprojection();
-}
-
-void ADepthReprojectionActor::DrawReprojection()
-{
-    if (!ReprojectionMID || !RT_ZED_Reprojected)
-    {
-        return;
-    }
-
-    PlateSync->UpdateDepth();
-
-    // Execute the reprojection shader every frame by drawing the material
-    // as a full-screen quad into the reprojected render target.
-    // This is a GPU-side operation - no CPU pixel iteration occurs.
-    UKismetRenderingLibrary::DrawMaterialToRenderTarget(
-        GetWorld(),
-        RT_ZED_Reprojected,
-        ReprojectionMID
-    );
-}
-
-void ADepthReprojectionActor::ComputeRotationMatrix(
-    FVector& OutRow0,
-    FVector& OutRow1,
-    FVector& OutRow2) const
-{
-    // Convert degrees to radians
-    const float DegToRad = PI / 180.0f;
-    const float Rx_rad = ExtrinsicRotation_Degrees.X * DegToRad;
-    const float Ry_rad = ExtrinsicRotation_Degrees.Y * DegToRad;
-    const float Rz_rad = ExtrinsicRotation_Degrees.Z * DegToRad;
-
-    // Precompute trig values
-    const float cx = FMath::Cos(Rx_rad);
-    const float sx = FMath::Sin(Rx_rad);
-    const float cy = FMath::Cos(Ry_rad);
-    const float sy = FMath::Sin(Ry_rad);
-    const float cz = FMath::Cos(Rz_rad);
-    const float sz = FMath::Sin(Rz_rad);
-
-    // Rotation matrix R = Rz * Ry * Rx (XYZ Euler convention matching OpenCV output)
-    // This matrix rotates a point from ZED camera space to Sony camera space.
-    // R * P_zed + T = P_sony
-    //
-    // Row 0: [cy*cz,  cz*sx*sy - cx*sz,  cx*cz*sy + sx*sz]
-    // Row 1: [cy*sz,  cx*cz + sx*sy*sz,  cx*sy*sz - cz*sx]
-    // Row 2: [-sy,    cy*sx,             cx*cy            ]
-
-    OutRow0 = FVector(
-        cy * cz,
-        cz * sx * sy - cx * sz,
-        cx * cz * sy + sx * sz
-    );
-
-    OutRow1 = FVector(
-        cy * sz,
-        cx * cz + sx * sy * sz,
-        cx * sy * sz - cz * sx
-    );
-
-    OutRow2 = FVector(
-        -sy,
-        cy * sx,
-        cx * cy
-    );
-
-    // The HLSL inverse transform uses R^T (transpose) to go from Sony back to ZED.
-    // R^T rows are R columns - this is computed in the HLSL Custom node directly
-    // from the row vectors passed here, so only the forward R rows are needed.
-}
-
-void ADepthReprojectionActor::UpdateMaterialParameters()
-{
-    if (!ReprojectionMID)
-    {
-        return;
-    }
-
-    // Compute the rotation matrix from calibrated Euler angles
-    FVector Row0, Row1, Row2;
-    ComputeRotationMatrix(Row0, Row1, Row2);
-
-    // Pass rotation matrix rows to HLSL as vector parameters.
-    // The HLSL uses these to build both R and R^T for the backward warp.
-    ReprojectionMID->SetVectorParameterValue(FName("R_Row0"), FLinearColor(Row0.X, Row0.Y, Row0.Z, 0.0f));
-    ReprojectionMID->SetVectorParameterValue(FName("R_Row1"), FLinearColor(Row1.X, Row1.Y, Row1.Z, 0.0f));
-    ReprojectionMID->SetVectorParameterValue(FName("R_Row2"), FLinearColor(Row2.X, Row2.Y, Row2.Z, 0.0f));
-
-    // Pass extrinsic translation in metres
-    ReprojectionMID->SetVectorParameterValue(
-        FName("T_Metres"),
-        FLinearColor(
-            ExtrinsicTranslation_Metres.X,
-            ExtrinsicTranslation_Metres.Y,
-            ExtrinsicTranslation_Metres.Z,
-            0.0f
-        )
-    );
-
-    // Sony intrinsics in pixel units
-    ReprojectionMID->SetScalarParameterValue(FName("Sony_FX"), Sony_FX);
-    ReprojectionMID->SetScalarParameterValue(FName("Sony_FY"), Sony_FY);
-    ReprojectionMID->SetScalarParameterValue(FName("Sony_CX"), Sony_CX);
-    ReprojectionMID->SetScalarParameterValue(FName("Sony_CY"), Sony_CY);
-
-    // ZED intrinsics in pixel units
-    ReprojectionMID->SetScalarParameterValue(FName("ZED_FX"), ZED_FX);
-    ReprojectionMID->SetScalarParameterValue(FName("ZED_FY"), ZED_FY);
-    ReprojectionMID->SetScalarParameterValue(FName("ZED_CX"), ZED_CX);
-    ReprojectionMID->SetScalarParameterValue(FName("ZED_CY"), ZED_CY);
-
-    // Depth range matching zed_streamer.py constants
-    ReprojectionMID->SetScalarParameterValue(FName("DepthMin_m"), DepthMin_Metres);
-    ReprojectionMID->SetScalarParameterValue(FName("DepthMax_m"), DepthMax_Metres);
-
-    // Image dimensions
-    ReprojectionMID->SetScalarParameterValue(FName("ImageWidth"), ImageWidth);
-    ReprojectionMID->SetScalarParameterValue(FName("ImageHeight"), ImageHeight);
+    bReady = true;
+    UE_LOG(LogPlateSync, Log, TEXT("Calibration in use: %s. Depth range %.2f to %.2f m."), *Calibration->Source, DepthMin_Metres, DepthMax_Metres);
 }
 
 void ADepthReprojectionActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -256,44 +91,131 @@ void ADepthReprojectionActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
     Super::EndPlay(EndPlayReason);
 }
 
-FVector2D ADepthReprojectionActor::UndistortPixel(double PixelX, double PixelY) const
+void ADepthReprojectionActor::Tick(float DeltaTime)
 {
-    const double Xd = (PixelX - Sony_CX) / Sony_FX;
-    const double Yd = (PixelY - Sony_CY) / Sony_FY;
-    if (!bCorrectLensDistortion)
+    Super::Tick(DeltaTime);
+    if (!bReady)
     {
-        return FVector2D(Xd, Yd);
+        return;
     }
 
-    // The distortion model gives distorted from undistorted positions. Its
-    // inverse has no formula, so the undistorted position is refined step by step.
-    double X = Xd;
-    double Y = Yd;
-    for (int32 i = 0; i < LensIterations; ++i)
+    // The scene captures can be created after this actor, so they are searched
+    // until they exist.
+    if (!bSceneCapturesReady)
     {
-        const double R2 = X * X + Y * Y;
-        const double Radial = 1.0 + R2 * (Plate_K1 + R2 * (Plate_K2 + R2 * Plate_K3));
-        const double Dx = 2.0 * Plate_P1 * X * Y + Plate_P2 * (R2 + 2.0 * X * X);
-        const double Dy = Plate_P1 * (R2 + 2.0 * Y * Y) + 2.0 * Plate_P2 * X * Y;
-        X = (Xd - Dx) / Radial;
-        Y = (Yd - Dy) / Radial;
+        bSceneCapturesReady = SetupSceneCaptures();
+        if (bSceneCapturesReady)
+        {
+            SetupTrackedCamera();
+        }
+        else if (!bSearchWarningShown && GetWorld()->GetTimeSeconds() - SearchStartTime > 2.0)
+        {
+            bSearchWarningShown = true;
+            UE_LOG(LogPlateSync, Error, TEXT("No scene capture draws into RT_CG_Color or RT_CG_Depth. Assign both render targets in the Details panel."));
+        }
     }
-    return FVector2D(X, Y);
+
+    if (!bDrivenByBlueprint)
+    {
+        DrawReprojection();
+    }
 }
+
+// -----------------------------------------------------------------------------
+// Depth
+// -----------------------------------------------------------------------------
+
+void ADepthReprojectionActor::Reproject()
+{
+    bDrivenByBlueprint = true;
+    DrawReprojection();
+}
+
+void ADepthReprojectionActor::DrawReprojection()
+{
+    if (!bReady)
+    {
+        return;
+    }
+    PlateSync->UpdateDepth();
+    WriteExtrinsics();
+    UKismetRenderingLibrary::DrawMaterialToRenderTarget(this, RT_ZED_Reprojected, ReprojectionMID);
+}
+
+void ADepthReprojectionActor::WriteMaterialParameters()
+{
+    const struct
+    {
+        const TCHAR* Name;
+        double Value;
+    } Values[] = {
+        { TEXT("ZED_FX"), Calibration->DepthFocal.X },
+        { TEXT("ZED_FY"), Calibration->DepthFocal.Y },
+        { TEXT("ZED_CX"), Calibration->DepthCentre.X },
+        { TEXT("ZED_CY"), Calibration->DepthCentre.Y },
+        { TEXT("DepthMin_m"), DepthMin_Metres },
+        { TEXT("DepthMax_m"), DepthMax_Metres },
+        { TEXT("ImageWidth"), static_cast<double>(Calibration->ImageWidth) },
+        { TEXT("ImageHeight"), static_cast<double>(Calibration->ImageHeight) }
+    };
+    for (const auto& Entry : Values)
+    {
+        ReprojectionMID->SetScalarParameterValue(FName(Entry.Name), static_cast<float>(Entry.Value));
+    }
+    WriteExtrinsics();
+}
+
+void ADepthReprojectionActor::WriteExtrinsics()
+{
+    // Calibration:  plate = R * depth(now) + T
+    // Movement:     depth(now) = Rm * depth(capture) + Tm
+    // Combined:     plate = (R * Rm) * depth(capture) + (R * Tm + T)
+    // The columns of Rm are the images of the three OpenCV axes.
+    const FTransform& Motion = PlateSync->GetDepthCameraMotion();
+    const FVector ColumnX = ToOpenCV(Motion.TransformVectorNoScale(ToUnreal(FVector(1.0, 0.0, 0.0))));
+    const FVector ColumnY = ToOpenCV(Motion.TransformVectorNoScale(ToUnreal(FVector(0.0, 1.0, 0.0))));
+    const FVector ColumnZ = ToOpenCV(Motion.TransformVectorNoScale(ToUnreal(FVector(0.0, 0.0, 1.0))));
+    const FVector Tm = ToOpenCV(Motion.GetTranslation()) / CentimetresPerMetre;
+
+    const FVector Rows[] = { Calibration->RotationRow0, Calibration->RotationRow1, Calibration->RotationRow2 };
+    const TCHAR* Names[] = { TEXT("R_Row0"), TEXT("R_Row1"), TEXT("R_Row2") };
+    for (int32 i = 0; i < 3; ++i)
+    {
+        const FVector Row(
+            FVector::DotProduct(Rows[i], ColumnX),
+            FVector::DotProduct(Rows[i], ColumnY),
+            FVector::DotProduct(Rows[i], ColumnZ));
+        ReprojectionMID->SetVectorParameterValue(FName(Names[i]), FLinearColor(Row.X, Row.Y, Row.Z, 0.0f));
+    }
+
+    const FVector T = Calibration->Translation + FVector(
+        FVector::DotProduct(Rows[0], Tm),
+        FVector::DotProduct(Rows[1], Tm),
+        FVector::DotProduct(Rows[2], Tm));
+    ReprojectionMID->SetVectorParameterValue(FName("T_Metres"), FLinearColor(T.X, T.Y, T.Z, 0.0f));
+}
+
+// -----------------------------------------------------------------------------
+// Lens
+// -----------------------------------------------------------------------------
 
 FVector2D ADepthReprojectionActor::ComputeCGExtent() const
 {
     // The largest angles occur on the border of the plate.
+    const double Width = Calibration->ImageWidth;
+    const double Height = Calibration->ImageHeight;
     double MaxX = 0.0;
     double MaxY = 0.0;
     constexpr int32 Steps = 64;
     for (int32 i = 0; i <= Steps; ++i)
     {
-        const double U = ImageWidth * i / Steps;
-        const double V = ImageHeight * i / Steps;
+        const double U = Width * i / Steps;
+        const double V = Height * i / Steps;
         const FVector2D Border[] = {
-            UndistortPixel(U, 0.0), UndistortPixel(U, ImageHeight),
-            UndistortPixel(0.0, V), UndistortPixel(ImageWidth, V)
+            Calibration->PixelToRay(U, 0.0, bCorrectLensDistortion),
+            Calibration->PixelToRay(U, Height, bCorrectLensDistortion),
+            Calibration->PixelToRay(0.0, V, bCorrectLensDistortion),
+            Calibration->PixelToRay(Width, V, bCorrectLensDistortion)
         };
         for (const FVector2D& Ray : Border)
         {
@@ -303,47 +225,9 @@ FVector2D ADepthReprojectionActor::ComputeCGExtent() const
     }
 
     // The scene capture has square pixels and the shape of the plate.
-    const double Aspect = ImageWidth / ImageHeight;
+    const double Aspect = Width / Height;
     const double HalfWidth = FMath::Max(MaxX, MaxY * Aspect) * (1.0 + OverscanMargin);
     return FVector2D(HalfWidth, HalfWidth / Aspect);
-}
-
-void ADepthReprojectionActor::UpdateLensParameters()
-{
-    if (!bMaterialsUseLensFunction)
-    {
-        return;
-    }
-    if (!PlateLensParameters)
-    {
-        UE_LOG(LogTemp, Error, TEXT("ADepthReprojectionActor: PlateLensParameters is not assigned. Assign MPC_PlateLens in the Details panel."));
-        return;
-    }
-
-    const FVector2D Extent = ComputeCGExtent();
-    const FIntPoint TargetSize = ComputeCGTargetSize();
-    const float On = bCorrectLensDistortion ? 1.0f : 0.0f;
-    struct FNamedValue
-    {
-        FName Name;
-        FLinearColor Value;
-    };
-    const FNamedValue Values[] = {
-        { FName("PlateIntrinsics"), FLinearColor(Sony_FX, Sony_FY, Sony_CX, Sony_CY) },
-        { FName("PlateDistortion"), FLinearColor(On * Plate_K1, On * Plate_K2, On * Plate_P1, On * Plate_P2) },
-        { FName("PlateDistortionK3AndExtent"), FLinearColor(On * Plate_K3, static_cast<float>(Extent.X), static_cast<float>(Extent.Y), 0.0f) },
-        { FName("PlateSize"), FLinearColor(ImageWidth, ImageHeight, 1.0f / ImageWidth, 1.0f / ImageHeight) },
-        { FName("CGTargetSize"), FLinearColor(TargetSize.X, TargetSize.Y, 1.0f / TargetSize.X, 1.0f / TargetSize.Y) }
-    };
-    for (const FNamedValue& Entry : Values)
-    {
-        if (!PlateLensParameters->GetVectorParameterByName(Entry.Name))
-        {
-            UE_LOG(LogTemp, Error, TEXT("ADepthReprojectionActor: Vector parameter '%s' is missing in %s."), *Entry.Name.ToString(), *PlateLensParameters->GetName());
-            continue;
-        }
-        UKismetMaterialLibrary::SetVectorParameterValue(this, PlateLensParameters, Entry.Name, Entry.Value);
-    }
 }
 
 FIntPoint ADepthReprojectionActor::ComputeCGTargetSize() const
@@ -351,22 +235,51 @@ FIntPoint ADepthReprojectionActor::ComputeCGTargetSize() const
     if (!bResizeCGTargets)
     {
         const UTextureRenderTarget2D* Target = RT_CG_Depth ? RT_CG_Depth : RT_CG_Color;
-        return Target ? FIntPoint(Target->SizeX, Target->SizeY)
-            : FIntPoint(FMath::RoundToInt32(ImageWidth), FMath::RoundToInt32(ImageHeight));
+        return Target ? FIntPoint(Target->SizeX, Target->SizeY) : FIntPoint(Calibration->ImageWidth, Calibration->ImageHeight);
     }
     // Same number of pixels per angle as the plate. Multiples of 16 keep the
     // 16:9 shape exact.
-    const int32 Width = FMath::RoundToInt32(2.0 * ComputeCGExtent().X * Sony_FX / 16.0) * 16;
-    return FIntPoint(Width, FMath::RoundToInt32(Width * ImageHeight / ImageWidth));
+    const int32 Width = FMath::RoundToInt32(2.0 * ComputeCGExtent().X * Calibration->PlateFocal.X / 16.0) * 16;
+    return FIntPoint(Width, FMath::RoundToInt32(static_cast<double>(Width) * Calibration->ImageHeight / Calibration->ImageWidth));
 }
+
+void ADepthReprojectionActor::WriteLensParameters()
+{
+    const FVector2D Extent = ComputeCGExtent();
+    const FIntPoint TargetSize = ComputeCGTargetSize();
+    const float Width = static_cast<float>(Calibration->ImageWidth);
+    const float Height = static_cast<float>(Calibration->ImageHeight);
+    const FVector Radial = bCorrectLensDistortion ? Calibration->PlateRadial : FVector::ZeroVector;
+    const FVector2D Tangential = bCorrectLensDistortion ? Calibration->PlateTangential : FVector2D::ZeroVector;
+    const struct
+    {
+        const TCHAR* Name;
+        FLinearColor Value;
+    } Values[] = {
+        { TEXT("PlateIntrinsics"), FLinearColor(Calibration->PlateFocal.X, Calibration->PlateFocal.Y, Calibration->PlateCentre.X, Calibration->PlateCentre.Y) },
+        { TEXT("PlateDistortion"), FLinearColor(Radial.X, Radial.Y, Tangential.X, Tangential.Y) },
+        { TEXT("PlateDistortionK3AndExtent"), FLinearColor(Radial.Z, Extent.X, Extent.Y, 0.0f) },
+        { TEXT("PlateSize"), FLinearColor(Width, Height, 1.0f / Width, 1.0f / Height) },
+        { TEXT("CGTargetSize"), FLinearColor(TargetSize.X, TargetSize.Y, 1.0f / TargetSize.X, 1.0f / TargetSize.Y) }
+    };
+    for (const auto& Entry : Values)
+    {
+        const FName Name(Entry.Name);
+        if (!PlateLensParameters->GetVectorParameterByName(Name))
+        {
+            UE_LOG(LogPlateSync, Error, TEXT("Vector parameter '%s' is missing in %s."), Entry.Name, *PlateLensParameters->GetName());
+            continue;
+        }
+        UKismetMaterialLibrary::SetVectorParameterValue(this, PlateLensParameters, Name, Entry.Value);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// CG layer and tracked camera
+// -----------------------------------------------------------------------------
 
 bool ADepthReprojectionActor::SetupSceneCaptures()
 {
-    if (!RT_CG_Color && !RT_CG_Depth)
-    {
-        return false;
-    }
-
     TArray<USceneCaptureComponent2D*> Captures;
     for (TObjectIterator<USceneCaptureComponent2D> It; It; ++It)
     {
@@ -382,14 +295,9 @@ bool ADepthReprojectionActor::SetupSceneCaptures()
     }
 
     PlateSync->SetSceneCaptures(Captures);
-    if (!bMaterialsUseLensFunction)
-    {
-        UE_LOG(LogTemp, Log, TEXT("ADepthReprojectionActor: %d CG scene captures, lens correction not in use."), Captures.Num());
-        return true;
-    }
+    ShowCGLayers(Captures);
 
-    const FVector2D Extent = ComputeCGExtent();
-    const float FieldOfView = static_cast<float>(FMath::RadiansToDegrees(2.0 * FMath::Atan(Extent.X)));
+    const float FieldOfView = static_cast<float>(FMath::RadiansToDegrees(2.0 * FMath::Atan(ComputeCGExtent().X)));
     for (USceneCaptureComponent2D* Capture : Captures)
     {
         Capture->FOVAngle = FieldOfView;
@@ -410,7 +318,51 @@ bool ADepthReprojectionActor::SetupSceneCaptures()
         Resize(RT_CG_Depth, OriginalDepthSize);
     }
 
-    UE_LOG(LogTemp, Log, TEXT("ADepthReprojectionActor: %d CG scene captures, field of view %.2f degrees, target size %s, lens correction %s."),
+    UE_LOG(LogPlateSync, Log, TEXT("%d CG scene captures, field of view %.2f degrees, target size %s, lens correction %s."),
         Captures.Num(), FieldOfView, bResizeCGTargets ? *Size.ToString() : TEXT("unchanged"), bCorrectLensDistortion ? TEXT("on") : TEXT("off"));
     return true;
+}
+
+void ADepthReprojectionActor::ShowCGLayers(const TArray<USceneCaptureComponent2D*>& Captures) const
+{
+    // Actors are added to the lists of the scene captures and never removed, so
+    // Blueprints can add the actors that they spawn.
+    FString Names;
+    int32 Count = 0;
+    for (TActorIterator<AActor> It(GetWorld()); It; ++It)
+    {
+        AActor* Actor = *It;
+        if (!Actor->Layers.ContainsByPredicate([this](const FName& Layer) { return CGLayers.Contains(Layer); }))
+        {
+            continue;
+        }
+        for (USceneCaptureComponent2D* Capture : Captures)
+        {
+            Capture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+            Capture->ShowOnlyActors.AddUnique(Actor);
+        }
+        ++Count;
+        Names += (Names.IsEmpty() ? TEXT("") : TEXT(", ")) + Actor->GetActorNameOrLabel();
+    }
+    if (Count == 0)
+    {
+        UE_LOG(LogPlateSync, Warning, TEXT("No actor is in the layers of CGLayers. The composite shows no CG."));
+        return;
+    }
+    UE_LOG(LogPlateSync, Log, TEXT("CG layer shows %d actors: %s"), Count, *Names);
+}
+
+void ADepthReprojectionActor::SetupTrackedCamera() const
+{
+    if (!TrackedCamera)
+    {
+        return;
+    }
+    TrackedCamera->SetActorRelativeTransform(FTransform(Calibration->LensOffsetRotation, Calibration->LensOffsetLocation));
+
+    if (UCineCameraComponent* Camera = TrackedCamera->FindComponentByClass<UCineCameraComponent>())
+    {
+        Camera->SetCurrentFocalLength(static_cast<float>(Calibration->PlateFocal.X * Camera->Filmback.SensorWidth / Calibration->ImageWidth));
+    }
+    UE_LOG(LogPlateSync, Log, TEXT("Lens offset %s cm set on the tracked camera."), *Calibration->LensOffsetLocation.ToCompactString());
 }

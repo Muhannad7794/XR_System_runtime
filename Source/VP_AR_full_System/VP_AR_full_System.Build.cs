@@ -19,6 +19,10 @@ public class VP_AR_full_System : ModuleRules
             "AudioMixer", "AudioExtensions"
         });
 
+        // Json: import of the calibration file. CinematicCamera: focal length of the
+        // tracked camera.
+        PrivateDependencyModuleNames.AddRange(new string[] { "Json", "CinematicCamera" });
+
 		// Uncomment if you are using Slate UI
 		// PrivateDependencyModuleNames.AddRange(new string[] { "Slate", "SlateCore" });
 		
