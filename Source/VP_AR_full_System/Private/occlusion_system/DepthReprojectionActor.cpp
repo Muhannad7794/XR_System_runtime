@@ -41,9 +41,9 @@ void ADepthReprojectionActor::BeginPlay()
         UE_LOG(LogPlateSync, Error, TEXT("No calibration. Assign DA_SpatialCalibration to Calibration and press Import From Json in that asset. Depth and lens correction are off."));
         return;
     }
-    if (!ReprojectionMaterial || !RT_ZED_Reprojected || !PlateLensParameters)
+    if (!DepthCleanMaterial || !ReprojectionMaterial || !RT_ZED_Reprojected || !PlateLensParameters)
     {
-        UE_LOG(LogPlateSync, Error, TEXT("Assign ReprojectionMaterial, RT_ZED_Reprojected and PlateLensParameters. Depth and lens correction are off."));
+        UE_LOG(LogPlateSync, Error, TEXT("Assign DepthCleanMaterial, ReprojectionMaterial, RT_ZED_Reprojected and PlateLensParameters. Depth and lens correction are off."));
         return;
     }
     if (Calibration->IsOutdated())
@@ -51,23 +51,10 @@ void ADepthReprojectionActor::BeginPlay()
         UE_LOG(LogPlateSync, Warning, TEXT("%s has changed since the import. Press Import From Json in %s to use the new values."), *Calibration->JsonFile.FilePath, *Calibration->GetName());
     }
 
-    ReprojectionMID = UMaterialInstanceDynamic::Create(ReprojectionMaterial, this);
-
-    // Bind the depth map that belongs to the current plate image. Without it, the
-    // material keeps its default texture, the live depth stream.
     PlateSync->InitialiseDepth(FIntPoint(Calibration->ImageWidth, Calibration->ImageHeight));
-    if (UTextureRenderTarget2D* SyncedDepth = PlateSync->GetSyncedDepth())
+    if (!SetupDepthPasses())
     {
-        const FName ParameterName("ZEDDepthTex");
-        UTexture* DefaultTexture = nullptr;
-        if (ReprojectionMaterial->GetTextureParameterValue(FHashedMaterialParameterInfo(ParameterName), DefaultTexture))
-        {
-            ReprojectionMID->SetTextureParameterValue(ParameterName, SyncedDepth);
-        }
-        else
-        {
-            UE_LOG(LogPlateSync, Error, TEXT("%s has no texture parameter named ZEDDepthTex. The depth map is not synchronised."), *ReprojectionMaterial->GetName());
-        }
+        return;
     }
 
     WriteMaterialParameters();
@@ -131,6 +118,49 @@ void ADepthReprojectionActor::Reproject()
     DrawReprojection();
 }
 
+bool ADepthReprojectionActor::SetupDepthPasses()
+{
+    // Synchronised depth map -> clean-up -> reprojection.
+    const struct
+    {
+        UMaterialInterface* Material;
+        FName Parameter;
+    } Inputs[] = {
+        { DepthCleanMaterial, FName("DepthTex") },
+        { ReprojectionMaterial, FName("ZEDDepthTex") }
+    };
+    for (const auto& Input : Inputs)
+    {
+        UTexture* DefaultTexture = nullptr;
+        if (!Input.Material->GetTextureParameterValue(FHashedMaterialParameterInfo(Input.Parameter), DefaultTexture))
+        {
+            UE_LOG(LogPlateSync, Error, TEXT("%s has no texture parameter named %s. Depth is off."), *Input.Material->GetName(), *Input.Parameter.ToString());
+            return false;
+        }
+    }
+
+    // 32-bit float keeps the values between the 8-bit steps that the clean-up
+    // calculates.
+    CleanDepth = UKismetRenderingLibrary::CreateRenderTarget2D(this, Calibration->ImageWidth, Calibration->ImageHeight, RTF_R32f, FLinearColor::White, false);
+    if (!CleanDepth)
+    {
+        UE_LOG(LogPlateSync, Error, TEXT("The render target for the cleaned depth map could not be created. Depth is off."));
+        return false;
+    }
+
+    // Without a synchronised depth map, the clean-up keeps the default texture of
+    // its material, the live depth stream.
+    DepthCleanMID = UMaterialInstanceDynamic::Create(DepthCleanMaterial, this);
+    if (UTextureRenderTarget2D* SyncedDepth = PlateSync->GetSyncedDepth())
+    {
+        DepthCleanMID->SetTextureParameterValue(FName("DepthTex"), SyncedDepth);
+    }
+
+    ReprojectionMID = UMaterialInstanceDynamic::Create(ReprojectionMaterial, this);
+    ReprojectionMID->SetTextureParameterValue(FName("ZEDDepthTex"), CleanDepth);
+    return true;
+}
+
 void ADepthReprojectionActor::DrawReprojection()
 {
     if (!bReady)
@@ -138,6 +168,7 @@ void ADepthReprojectionActor::DrawReprojection()
         return;
     }
     PlateSync->UpdateDepth();
+    UKismetRenderingLibrary::DrawMaterialToRenderTarget(this, CleanDepth, DepthCleanMID);
     WriteExtrinsics();
     UKismetRenderingLibrary::DrawMaterialToRenderTarget(this, RT_ZED_Reprojected, ReprojectionMID);
 }

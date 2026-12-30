@@ -17,7 +17,7 @@ class UTextureRenderTarget2D;
  *
  * Connects the calibration of the camera rig with the compositing:
  *
- *   Depth   Draws the depth map as seen by the plate camera, into
+ *   Depth   Cleans the depth map, then draws it as seen by the plate camera, into
  *           RT_ZED_Reprojected. The compositing materials compare it with the
  *           depth of the CG layer.
  *   Lens    The plate shows the distortion of its real lens, CG has none. The
@@ -75,6 +75,11 @@ public:
     /** Synchronises depth and CG with the plate. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Depth")
     UPlateSyncComponent* PlateSync;
+
+    /** M_ZED_DepthClean. Removes missing and false values at the outline of
+     *  objects before the reprojection. */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Depth")
+    UMaterialInterface* DepthCleanMaterial;
 
     /** M_ZED_DepthReproject. */
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Depth")
@@ -148,8 +153,19 @@ private:
     void ShowCGLayers(const TArray<USceneCaptureComponent2D*>& Captures) const;
     void SetupTrackedCamera() const;
 
+    /** Creates the clean-up pass and connects it to the reprojection. Returns
+     *  false if an asset is missing. */
+    bool SetupDepthPasses();
+
+    UPROPERTY(Transient)
+    UMaterialInstanceDynamic* DepthCleanMID;
+
     UPROPERTY(Transient)
     UMaterialInstanceDynamic* ReprojectionMID;
+
+    /** Cleaned depth map, input of the reprojection. */
+    UPROPERTY(Transient)
+    UTextureRenderTarget2D* CleanDepth;
 
     bool bReady = false;
     bool bDrivenByBlueprint = false;
