@@ -81,6 +81,11 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync", meta = (ClampMin = "-100", ClampMax = "100"))
     float DepthTrim_ms = 0.0f;
 
+    /** Correction for the CG layer only, in milliseconds. If the CG layer is
+ *  measured to be late by x ms, enter x. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync", meta = (ClampMin = "-100", ClampMax = "100"))
+    float CGTrim_ms = 0.0f;
+
     /** The NDI receiver of the depth stream. Its timecode is the capture time. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync")
     UNDIMediaReceiver* DepthReceiver = nullptr;

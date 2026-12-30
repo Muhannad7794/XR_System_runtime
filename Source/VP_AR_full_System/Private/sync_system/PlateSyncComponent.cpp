@@ -7,6 +7,7 @@
 #include "GameFramework/Actor.h"
 #include "ILiveLinkClient.h"
 #include "Kismet/KismetRenderingLibrary.h"
+#include "LiveLinkSourceSettings.h"
 #include "Misc/App.h"
 #include "RenderingThread.h"
 #include "RHICommandList.h"
@@ -67,6 +68,24 @@ namespace
         }
         OutPose = Data->Transform;
         return true;
+    }
+
+    /** LiveLink subtracts these offsets from every requested time. The clock
+    *  offset is the mean arrival delay of the poses. The poses are labelled with
+    *  their capture time, so this delay must not be subtracted a second time. */
+    double GetLiveLinkOffset(const ILiveLinkClient& Client, const FLiveLinkSubjectName& Subject)
+    {
+        for (const FLiveLinkSubjectKey& Key : Client.GetSubjects(false, false))
+        {
+            if (Key.SubjectName.Name == Subject.Name)
+            {
+                const ULiveLinkSourceSettings* Settings = Client.GetSourceSettings(Key.Source);
+                return Settings
+                    ? Settings->BufferSettings.EngineTimeOffset + Settings->BufferSettings.EngineTimeClockOffset
+                    : 0.0;
+            }
+        }
+        return 0.0;
     }
 }
 
@@ -261,9 +280,15 @@ void UPlateSyncComponent::UpdateDepth()
 bool UPlateSyncComponent::GetPoseAt(double Time, FTransform& OutPose) const
 {
     ILiveLinkClient* Client = GetLiveLinkClient();
+    if (!Client)
+    {
+        return false;
+    }
+
+    // Cancels the offsets that LiveLink subtracts from the requested time.
+    const double RequestTime = Time + GetLiveLinkOffset(*Client, TrackingSubject);
     FLiveLinkSubjectFrameData Frame;
-    return Client
-        && Client->EvaluateFrameAtWorldTime_AnyThread(TrackingSubject, Time, ULiveLinkTransformRole::StaticClass(), Frame)
+    return Client->EvaluateFrameAtWorldTime_AnyThread(TrackingSubject, RequestTime, ULiveLinkTransformRole::StaticClass(), Frame)
         && ReadPose(Frame, OutPose);
 }
 
@@ -343,7 +368,7 @@ void UPlateSyncComponent::UpdateSceneCaptures()
     FTransform PoseWanted;
     if (!Client->EvaluateFrame_AnyThread(TrackingSubject, ULiveLinkTransformRole::StaticClass(), Frame)
         || !ReadPose(Frame, PoseNow)
-        || !GetPoseAt(WantedTime(), PoseWanted))
+        || !GetPoseAt(WantedTime() + CGTrim_ms / 1000.0, PoseWanted))
     {
         ResetSceneCaptures();
         return;
@@ -433,6 +458,11 @@ void UPlateSyncComponent::LogStatus()
         Clock->TrackingPacketAgeMs,
         !bSyncCG ? TEXT("newest") : bLastPoseValid ? TEXT("synced") : TEXT("NOT SYNCED (check TrackingSubject and TrackerAnchor)"),
         Captures.Num());
+    if (const ILiveLinkClient* Client = GetLiveLinkClient())
+    {
+        UE_LOG(LogPlateSync, Log, TEXT("LiveLink offset %.1f ms removed from the pose time | CG trim %.0f ms"),
+            GetLiveLinkOffset(*Client, TrackingSubject) * 1000.0, CGTrim_ms);
+    }
 }
 
 void UPlateSyncComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)

@@ -5,6 +5,8 @@
 
 #include "ILiveLinkClient.h"
 #include "LiveLinkTypes.h"
+#include "LiveLinkFrameInterpolationProcessor.h"
+#include "LiveLinkSubjectSettings.h"
 #include "Roles/LiveLinkCameraRole.h"
 #include "Roles/LiveLinkCameraTypes.h"
 #include "Roles/LiveLinkAnimationRole.h"
@@ -282,6 +284,27 @@ void FZEDLiveLinkSource::ProcessReceivedData(TSharedPtr<TArray<uint8>> ReceivedD
 						if (frameData.SubjectRole == ULiveLinkCameraRole::StaticClass())
 						{
 							UpdateCameraStaticData(SubjectName, frameData.CameraTransform);
+
+							// The editor rejects an interpolation processor while the
+							// subject settings hold no role. Both are therefore set here.
+							// Without interpolation LiveLink returns the closest pose,
+							// which causes steps of one frame.
+							if (ULiveLinkSubjectSettings* Settings = Cast<ULiveLinkSubjectSettings>(Client->GetSubjectSettings(Key)))
+							{
+								Settings->Role = ULiveLinkCameraRole::StaticClass();
+								if (!Settings->InterpolationProcessor)
+								{
+									UClass* ProcessorClass = LoadClass<ULiveLinkFrameInterpolationProcessor>(
+										nullptr, TEXT("/Script/LiveLink.LiveLinkBasicFrameInterpolationProcessor"));
+									if (ProcessorClass)
+									{
+										Settings->InterpolationProcessor =
+											NewObject<ULiveLinkFrameInterpolationProcessor>(Settings, ProcessorClass);
+									}
+								}
+								UE_LOG(LogZEDClockSync, Log, TEXT("Camera subject '%s': interpolation %s"),
+									*SubjectName.ToString(), Settings->InterpolationProcessor ? TEXT("on") : TEXT("off"));
+							}
 						}
 						else if (frameData.SubjectRole == ULiveLinkAnimationRole::StaticClass())
 						{
