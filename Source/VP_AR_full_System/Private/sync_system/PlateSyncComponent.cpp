@@ -1,6 +1,7 @@
 #include "sync_system/PlateSyncComponent.h"
 
 #include "Components/SceneCaptureComponent2D.h"
+#include "Components/StaticMeshComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Features/IModularFeatures.h"
@@ -8,6 +9,7 @@
 #include "ILiveLinkClient.h"
 #include "Kismet/KismetRenderingLibrary.h"
 #include "LiveLinkSourceSettings.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "Misc/App.h"
 #include "RenderingThread.h"
 #include "RHICommandList.h"
@@ -15,6 +17,7 @@
 #include "Roles/LiveLinkTransformTypes.h"
 #include "TextureResource.h"
 
+#include "AdaptiveSmoothingComponent.h"
 #include "ZEDLiveLinkSyncSubsystem.h"
 
 #include <Objects/Media/NDIMediaReceiver.h>
@@ -353,7 +356,42 @@ void UPlateSyncComponent::ResetSceneCaptures()
     bCapturesMoved = false;
 }
 
-void UPlateSyncComponent::UpdateSceneCaptures()
+void UPlateSyncComponent::SmoothPose(float DeltaTime, FTransform& Pose)
+{
+    if (!bSmoothCG)
+    {
+        PoseFilter = nullptr;
+        return;
+    }
+    if (!PoseFilter)
+    {
+        PoseFilter = NewObject<UAdaptiveSmoothingComponent>(GetTransientPackage());
+        PoseFilter->CurrentModel = EAdaptiveModel::OneEuro;
+    }
+    // Set in every frame, so that both values can be tuned during play.
+    for (FOneEuroAxisConfig& Axis : PoseFilter->OneEuroConfig)
+    {
+        Axis.FcMin = SmoothingMinCutoff_Hz;
+        Axis.Beta = SmoothingBeta;
+    }
+
+    FVector Location;
+    FRotator Rotation;
+    const FVector RawLocation = Pose.GetLocation();
+    const FRotator RawRotation = Pose.Rotator();
+    PoseFilter->GetSmoothedTransform(DeltaTime, RawLocation, RawRotation, Location, Rotation);
+    if (bLogSmoothing)
+    {
+        UE_LOG(LogPlateSync, Log, TEXT("TRACKDATA,%.4f,%s,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f"),
+            GetWorld()->GetTimeSeconds(), *SmoothingLogLabel,
+            RawLocation.X, RawLocation.Y, RawLocation.Z, RawRotation.Roll, RawRotation.Pitch, RawRotation.Yaw,
+            Location.X, Location.Y, Location.Z, Rotation.Roll, Rotation.Pitch, Rotation.Yaw);
+    }
+    Pose.SetLocation(Location);
+    Pose.SetRotation(Rotation.Quaternion());
+}
+
+void UPlateSyncComponent::UpdateSceneCaptures(float DeltaTime)
 {
     bLastPoseValid = false;
     ILiveLinkClient* Client = GetLiveLinkClient();
@@ -374,10 +412,21 @@ void UPlateSyncComponent::UpdateSceneCaptures()
         return;
     }
     bLastPoseValid = true;
+    SmoothPose(DeltaTime, PoseWanted);
 
     // The anchor is the tracked pose placed in the level: Anchor = Pose * Stage.
     // Stage follows from the values of this frame, so the anchor of the wanted
-    // moment is PoseWanted * Stage, independent of how the level is built.
+    // moment is PoseWanted * Stage, independent of how the level is built. Pose
+    // has to be the one that moved the anchor. If the anchor is smoothed, this is
+    // the output of its smoothing component and not the tracked pose.
+    if (const UAdaptiveSmoothingComponent* AnchorFilter = TrackerAnchor->FindComponentByClass<UAdaptiveSmoothingComponent>())
+    {
+        FTransform AnchorPose;
+        if (AnchorFilter->GetLastOutput(AnchorPose))
+        {
+            PoseNow = AnchorPose;
+        }
+    }
     const FTransform Anchor = TrackerAnchor->GetActorTransform();
     const FTransform Stage = PoseNow.Inverse() * Anchor;
     const FTransform AnchorWanted = PoseWanted * Stage;
@@ -405,7 +454,7 @@ void UPlateSyncComponent::UpdateSceneCaptures()
 void UPlateSyncComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
     Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
-    UpdateSceneCaptures();
+    UpdateSceneCaptures(DeltaTime);
     LogStatus();
 }
 
@@ -460,8 +509,9 @@ void UPlateSyncComponent::LogStatus()
         Captures.Num());
     if (const ILiveLinkClient* Client = GetLiveLinkClient())
     {
-        UE_LOG(LogPlateSync, Log, TEXT("LiveLink offset %.1f ms removed from the pose time | CG trim %.0f ms"),
-            GetLiveLinkOffset(*Client, TrackingSubject) * 1000.0, CGTrim_ms);
+        UE_LOG(LogPlateSync, Log, TEXT("LiveLink offset %.1f ms removed from the pose time | CG trim %.0f ms | CG smoothing %s"),
+            GetLiveLinkOffset(*Client, TrackingSubject) * 1000.0, CGTrim_ms,
+            bSmoothCG ? *FString::Printf(TEXT("on (min cutoff %.2f Hz, beta %.2f)"), SmoothingMinCutoff_Hz, SmoothingBeta) : TEXT("off"));
     }
 }
 

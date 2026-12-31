@@ -23,6 +23,13 @@ public class VP_AR_full_System : ModuleRules
         // tracked camera.
         PrivateDependencyModuleNames.AddRange(new string[] { "Json", "CinematicCamera" });
 
+        // Lighting system: download of the measured lighting (HTTP) and decoding of
+        // the sky map (ImageWrapper, ImageCore).
+        PrivateDependencyModuleNames.AddRange(new string[] { "HTTP", "ImageWrapper", "ImageCore" });
+
+        // Smoothing of the camera pose of the CG layer.
+        PrivateDependencyModuleNames.Add("AdaptiveTracking");
+
 		// Uncomment if you are using Slate UI
 		// PrivateDependencyModuleNames.AddRange(new string[] { "Slate", "SlateCore" });
 		

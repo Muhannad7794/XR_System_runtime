@@ -128,6 +128,15 @@ public:
         FVector& OutSmoothedLoc,
         FRotator& OutSmoothedRot);
 
+    // The transform returned by the last call of GetSmoothedTransform. False
+    // until the first call. Allows other components to relate the position of an
+    // actor to the smoothed pose that produced it.
+    bool GetLastOutput(FTransform& OutTransform) const
+    {
+        OutTransform = FTransform(InternalSmoothedRot, InternalSmoothedLoc);
+        return !bFirstFrame;
+    }
+
     // -----------------------------------------------------------------------
     // Runtime controls
     // -----------------------------------------------------------------------

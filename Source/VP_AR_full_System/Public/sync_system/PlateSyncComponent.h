@@ -5,6 +5,7 @@
 #include "LiveLinkTypes.h"
 #include "PlateSyncComponent.generated.h"
 
+class UAdaptiveSmoothingComponent;
 class UNDIMediaReceiver;
 class USceneCaptureComponent2D;
 class UTexture;
@@ -35,7 +36,8 @@ DECLARE_LOG_CATEGORY_EXTERN(LogPlateSync, Log, All);
  *           moment. The movement of people during this difference is not known
  *           and stays uncorrected.
  *   CG      The scene captures of the CG layer are placed at the camera pose of
- *           the wanted moment, interpolated between two tracked poses.
+ *           the wanted moment, interpolated between two tracked poses. The
+ *           pose can be smoothed.
  *
  * Only the scene captures are moved. The tracked camera itself keeps the newest
  * pose, so an LED wall that is driven by it gets no additional delay.
@@ -82,9 +84,34 @@ public:
     float DepthTrim_ms = 0.0f;
 
     /** Correction for the CG layer only, in milliseconds. If the CG layer is
- *  measured to be late by x ms, enter x. */
+     *  measured to be late by x ms, enter x. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync", meta = (ClampMin = "-100", ClampMax = "100"))
     float CGTrim_ms = 0.0f;
+
+    /** Smooths the camera pose of the CG layer with the One Euro filter of the
+     *  AdaptiveTracking plugin. Independent of the smoothing component of the
+     *  tracked camera, which acts on the LED wall only. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync|Smoothing")
+    bool bSmoothCG = false;
+
+    /** Cutoff frequency of a still camera. Lower values remove more trembling. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync|Smoothing", meta = (ClampMin = "0.05", ClampMax = "15"))
+    float SmoothingMinCutoff_Hz = 0.5f;
+
+    /** Rise of the cutoff with the speed of the camera (degrees or centimetres per
+     *  second). Higher values reduce the delay during movement. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync|Smoothing", meta = (ClampMin = "0", ClampMax = "50"))
+    float SmoothingBeta = 5.0f;
+
+    /** Writes the CG pose before and after the filter to the log in every frame,
+     *  in the TRACKDATA format read by the validation of XR_System_Tracking. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync|Smoothing")
+    bool bLogSmoothing = false;
+
+    /** Name of the recording in the log. Has to differ from the label used by the
+     *  tracked camera. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync|Smoothing")
+    FString SmoothingLogLabel = TEXT("AR");
 
     /** The NDI receiver of the depth stream. Its timecode is the capture time. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plate Sync")
@@ -147,12 +174,17 @@ private:
     bool GetPoseAt(double Time, FTransform& OutPose) const;
 
     void UpdateDepthCameraMotion(double DepthTime);
-    void UpdateSceneCaptures();
+    void UpdateSceneCaptures(float DeltaTime);
+    void SmoothPose(float DeltaTime, FTransform& Pose);
     void ResetSceneCaptures();
     void LogStatus();
 
     UPROPERTY(Transient)
     UTextureRenderTarget2D* SyncedDepth = nullptr;
+
+    /** Holds the state of the filter. Exists only while bSmoothCG is on. */
+    UPROPERTY(Transient)
+    UAdaptiveSmoothingComponent* PoseFilter = nullptr;
 
     /** Shared with the render thread. */
     TSharedPtr<FDepthHistory, ESPMode::ThreadSafe> History;
