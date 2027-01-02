@@ -16,6 +16,8 @@
 #include "EngineUtils.h"
 #include "HAL/PlatformTime.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "UObject/ConstructorHelpers.h"
 #include "UObject/UObjectIterator.h"
 
@@ -109,6 +111,10 @@ void ALightMatchingActor::OnResult(const FLightingResult& NewResult)
 {
     Result = NewResult;
     Apply();
+    const FLinearColor Correction = ChannelCorrection();
+    UE_LOG(LogLightMatching, Log, TEXT("Brightness for %s: gain %.4f, channels %.4f %.4f %.4f, %d adjusted lamps."),
+        IsWallProgram() ? TEXT("the LED wall") : TEXT("the composite"),
+        Gain, Correction.R, Correction.G, Correction.B, LampAdjustments.Num());
     for (const FMeasuredLamp& Lamp : Result.Lamps)
     {
         UE_LOG(LogLightMatching, Log, TEXT("  lamp %d: %s, %s, at %s m, %.2f x %.2f m"),
@@ -189,7 +195,7 @@ void ALightMatchingActor::ApplyStageLight(const FMeasuredLamp& Lamp, FMatchedLam
         Rect->SetSourceHeight(FMath::Max(Height, 1.0f));
         // The measured face is the whole emitter, without barn doors in front.
         Rect->SetBarnDoorLength(0.0f);
-        SetEmission(Rect, Lamp.Colour, Lamp.Intensity * UnitScale());
+        SetEmission(Rect, Lamp.Id, Lamp.Colour, Lamp.Intensity * UnitScale());
         Rect->SetLightingChannels(false, true, false);
     }
     else if (USpotLightComponent* Spot = Cast<USpotLightComponent>(Light))
@@ -201,13 +207,13 @@ void ALightMatchingActor::ApplyStageLight(const FMeasuredLamp& Lamp, FMatchedLam
         Spot->SetOuterConeAngle(HalfAngle);
         Spot->SetInnerConeAngle(0.5f * HalfAngle);
         Spot->SetSourceRadius(0.5f * FMath::Max(Width, Height));
-        SetEmission(Spot, Lamp.Colour, Lamp.Intensity * UnitScale());
+        SetEmission(Spot, Lamp.Id, Lamp.Colour, Lamp.Intensity * UnitScale());
         Spot->SetLightingChannels(false, true, false);
     }
     else if (UDirectionalLightComponent* Distant = Cast<UDirectionalLightComponent>(Light))
     {
         // The position is unknown, so the light is the same everywhere.
-        SetEmission(Distant, Lamp.Colour, Lamp.IlluminanceAtProbe * UnitScale());
+        SetEmission(Distant, Lamp.Id, Lamp.Colour, Lamp.IlluminanceAtProbe * UnitScale());
         Distant->SetLightingChannels(true, true, false);
     }
     Light->SetVisibility(true);
@@ -243,7 +249,7 @@ void ALightMatchingActor::ApplyBackground(const FTransform& Stage)
         // Fog, water and translucent materials support one distant light only.
         // The strongest lamp gets the highest priority.
         Component->ForwardShadingPriority = Lights.Num() - Index;
-        SetEmission(Component, Light.Colour, Light.Illuminance * UnitScale());
+        SetEmission(Component, LampId, Light.Colour, Light.Illuminance * UnitScale());
         Component->SetLightingChannels(true, false, false);
         Component->SetVisibility(true);
         Component->MarkRenderStateDirty();
@@ -261,18 +267,77 @@ void ALightMatchingActor::ApplySky(const FTransform& Stage)
     SkyScale = Cubemap.Scale;
     SkyLuminance = Cubemap.MeanLuminance;
     SkyLight->SetVisibility(true);
-    SkyLight->SetLightColor(FLinearColor::White);
-    SkyLight->SetIntensity(static_cast<float>(SkyScale * UnitScale()));
+    // The colour of a light is limited to 1, so the strongest channel moves into
+    // the intensity.
+    const FLinearColor Correction = ChannelCorrection();
+    const float Strongest = FMath::Max3(Correction.R, Correction.G, Correction.B);
+    SkyLight->SetLightColor(Strongest > 0.0f
+        ? FLinearColor(Correction.R / Strongest, Correction.G / Strongest, Correction.B / Strongest)
+        : FLinearColor::Black);
+    SkyLight->SetIntensity(static_cast<float>(SkyScale * UnitScale() * Strongest));
     SkyLight->SetCubemap(Cubemap.Texture);
     SkyLight->RecaptureSky();
 }
 
-void ALightMatchingActor::SetEmission(ULightComponent* Light, const FLinearColor& Colour, double Brightness)
+void ALightMatchingActor::SetEmission(ULightComponent* Light, int32 LampId, const FLinearColor& Colour, double Brightness) const
 {
-    const double ColourLuminance = FMath::Max(static_cast<double>(LightingSystem::Luminance(Colour)), 0.01);
+    FLinearColor Base = Colour;
+    double Strength = Brightness;
+    if (const FLampAdjustment* Adjustment = LampAdjustments.Find(LampId))
+    {
+        Strength *= Adjustment->Brightness;
+        if (Adjustment->bReplaceColour)
+        {
+            Base = Adjustment->Colour;
+        }
+    }
+    const double BaseLuminance = FMath::Max(static_cast<double>(LightingSystem::Luminance(Base)), 0.01);
+
+    // The colour of a light is limited to 1, so the strongest channel moves into
+    // the intensity.
+    const FLinearColor Correction = ChannelCorrection();
+    const FLinearColor Corrected(Base.R * Correction.R, Base.G * Correction.G, Base.B * Correction.B);
+    const float Strongest = FMath::Max3(Corrected.R, Corrected.G, Corrected.B);
+
     Light->SetUseTemperature(false);
-    Light->SetLightColor(Colour, true);
-    Light->SetIntensity(static_cast<float>(Brightness / ColourLuminance));
+    Light->SetLightColor(Strongest > 0.0f
+        ? FLinearColor(Corrected.R / Strongest, Corrected.G / Strongest, Corrected.B / Strongest)
+        : FLinearColor::Black, true);
+    Light->SetIntensity(static_cast<float>(Strength / BaseLuminance * Strongest));
+}
+
+bool ALightMatchingActor::IsWallProgram()
+{
+    // nDisplay starts the programs of its cluster with this argument.
+    static const bool bWall = FParse::Param(FCommandLine::Get(), TEXT("dc_cluster"));
+    return bWall;
+}
+
+FLinearColor ALightMatchingActor::ChannelCorrection() const
+{
+    FLinearColor Correction = ColourCorrection;
+    if (IsWallProgram())
+    {
+        const float Wall = static_cast<float>(WallGain);
+        Correction.R *= Wall * WallColourCorrection.R;
+        Correction.G *= Wall * WallColourCorrection.G;
+        Correction.B *= Wall * WallColourCorrection.B;
+    }
+    return FLinearColor(FMath::Max(Correction.R, 0.0f), FMath::Max(Correction.G, 0.0f), FMath::Max(Correction.B, 0.0f));
+}
+
+void ALightMatchingActor::ListLamps()
+{
+    Modify();
+    for (const FMeasuredLamp& Lamp : Result.Lamps)
+    {
+        FLampAdjustment& Adjustment = LampAdjustments.FindOrAdd(Lamp.Id);
+        if (!Adjustment.bReplaceColour && Lamp.bOn)
+        {
+            // Start value for a manual colour.
+            Adjustment.Colour = Lamp.Colour;
+        }
+    }
 }
 
 double ALightMatchingActor::UnitScale() const

@@ -14,6 +14,25 @@ class USceneComponent;
 class USkyLightComponent;
 class UStaticMesh;
 
+/** Manual change of one lamp on top of its measured values. */
+USTRUCT(BlueprintType)
+struct FLampAdjustment
+{
+    GENERATED_BODY()
+
+    /** Factor for the brightness. 1: as measured, 0.5: half as bright. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lamp", meta = (ClampMin = "0"))
+    double Brightness = 1.0;
+
+    /** Use Colour in place of the measured colour. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lamp")
+    bool bReplaceColour = false;
+
+    /** Changes the colour only. The brightness of the lamp stays the same. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Lamp", meta = (EditCondition = "bReplaceColour", HideAlphaChannel))
+    FLinearColor Colour = FLinearColor::White;
+};
+
 /** The virtual lights of one physical lamp. */
 USTRUCT()
 struct FMatchedLamp
@@ -55,6 +74,19 @@ struct FMatchedLamp
  * untouched and light the background, or the stage if channel 1 is enabled on
  * them. Other Directional Lights and Sky Lights compete with the matched lighting
  * and are reported in Status.
+ *
+ * Brightness and colour are corrected in three steps:
+ *
+ *   Gain, ColourCorrection            From the comparison of a real and a virtual
+ *                                     chart in the composite. For all lights.
+ *   WallGain, WallColourCorrection    The same comparison on the LED wall, whose
+ *                                     screens have their own brightness and colour.
+ *                                     Used only by the nDisplay program that draws
+ *                                     the wall.
+ *   LampAdjustments                   Optional manual change of single lamps.
+ *
+ * The program of the LED wall reads these values from the saved level. After a
+ * change, the level has to be saved and the wall started again.
  *
  * The actor works in the editor and during play. In the editor, the AR objects
  * show the light of the background, because their channel is only changed during
@@ -108,6 +140,29 @@ public:
     /** Correction from the comparison of a real and a virtual grey card. */
     UPROPERTY(EditAnywhere, Category = "Brightness", meta = (ClampMin = "0"))
     double Gain = 1.0;
+
+    /** Correction for red, green and blue from the same comparison, in linear
+     *  values. 1, 1, 1: no change. Values above 1 are allowed. */
+    UPROPERTY(EditAnywhere, Category = "Brightness", meta = (HideAlphaChannel))
+    FLinearColor ColourCorrection = FLinearColor::White;
+
+    /** Additional factor for the LED wall. */
+    UPROPERTY(EditAnywhere, Category = "Brightness|LED Wall", meta = (ClampMin = "0"))
+    double WallGain = 1.0;
+
+    /** Additional correction for red, green and blue on the LED wall, in linear
+     *  values. 1, 1, 1: no change. */
+    UPROPERTY(EditAnywhere, Category = "Brightness|LED Wall", meta = (HideAlphaChannel))
+    FLinearColor WallColourCorrection = FLinearColor::White;
+
+    /** Manual changes of single lamps by their id. Lamps that are not in the list
+     *  are used as measured. */
+    UPROPERTY(EditAnywhere, Category = "Brightness|Lamps")
+    TMap<int32, FLampAdjustment> LampAdjustments;
+
+    /** Adds all lamps of the current result to LampAdjustments. */
+    UFUNCTION(CallInEditor, BlueprintCallable, Category = "Brightness|Lamps")
+    void ListLamps();
 
     /** Sets ReferenceIlluminance to the light that arrives at the reference point
      *  now. A start value until the grey card has been measured. */
@@ -167,9 +222,17 @@ private:
 
     static void Remove(FMatchedLamp& Matched);
 
-    /** Sets colour and brightness. The measured brightness refers to the visible
-     *  light, whereas Unreal Engine multiplies its intensity by the colour. */
-    static void SetEmission(ULightComponent* Light, const FLinearColor& Colour, double Brightness);
+    /** Sets colour and brightness of a light that represents the lamp LampId,
+     *  including the manual change of this lamp and the colour correction. The
+     *  measured brightness refers to the visible light, whereas Unreal Engine
+     *  multiplies its intensity by the colour. */
+    void SetEmission(ULightComponent* Light, int32 LampId, const FLinearColor& Colour, double Brightness) const;
+
+    /** True in the nDisplay program that draws the LED wall. */
+    static bool IsWallProgram();
+
+    /** Correction for red, green and blue in this program. */
+    FLinearColor ChannelCorrection() const;
 
     /** Factor from the units of the lighting node to the scene. */
     double UnitScale() const;
